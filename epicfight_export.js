@@ -166,25 +166,72 @@ function buildEFArmatureBones(armatureData) {
     return bones;
 }
 
+// Numeric skin indices refer to armature.joints, not necessarily hierarchy traversal order.
+// UUIDs survive .bbmodel reload and renaming. Never infer a foreign mesh's index table
+// from the names/order of an arbitrary Blockbench rig.
+const efMeshMetadata = [];
+function efRegisterMeshMetadata() {
+    if (typeof Property !== 'function') return;
+    for (const [type, kind, key] of [[typeof Armature !== 'undefined' && Armature, 'array', '_efJointOrder'],
+        [typeof Armature !== 'undefined' && Armature, 'boolean', '_efImportedRig'],
+        [Blockbench.Mesh, 'string', '_efPartName'], [Blockbench.Mesh, 'boolean', '_efImportedSkin'],
+        [Blockbench.MeshFace, 'string', '_efPartName'], [Blockbench.MeshFace, 'boolean', '_efIndices'],
+        [Blockbench.MeshFace, 'object', '_efLoopNormals']]) {
+        if (type && !type.properties?.[key]) efMeshMetadata.push(new Property(type, kind, key, {exposed: false}));
+    }
+}
+function efUnregisterMeshMetadata() {
+    for (const p of efMeshMetadata.splice(0)) if (p.class.properties[p.name] === p) p.delete();
+}
+function efGetMeshJointNames(armature, fallbackBoneNames) {
+    const order = armature?._efJointOrder;
+    if (!order?.length) return fallbackBoneNames;
+    const byId = new Map(getDeformBones(armature).map(b => [b.uuid, b.name]));
+    if (new Set(order).size !== order.length || order.some(id => !byId.has(id))) {
+        throw new Error('Original EpicFight joint order no longer matches this skeleton (missing or duplicate joint). Reimport the matching armature.');
+    }
+    const names = order.map(id => byId.get(id));
+    const ordered = new Set(names);
+    if (ordered.size !== names.length || new Set(fallbackBoneNames).size !== fallbackBoneNames.length) throw new Error('Duplicate bone names in EpicFight armature.');
+    return names.concat(fallbackBoneNames.filter(name => !ordered.has(name)));
+}
+function efValidateImportedJointTable(joints, bones) {
+    if (!Array.isArray(joints) || !joints.length) return [];
+    const boneNames = new Set(bones.map(b => b.name));
+    if (new Set(joints).size !== joints.length || bones.length !== boneNames.size ||
+        joints.length !== boneNames.size || joints.some(name => !boneNames.has(name))) {
+        throw new Error('EpicFight armature.joints does not match the bone hierarchy. Cannot map numeric skin indices safely.');
+    }
+    return joints.slice();
+}
 function buildEFVertexWeights(vertexCount, vcounts, vindices, weights, jointNames) {
-    if (!Array.isArray(vcounts) || !Array.isArray(vindices) || !Array.isArray(weights) || !jointNames || !jointNames.length) {
-        return {};
+    if (!Array.isArray(vcounts) || vcounts.length !== vertexCount ||
+        !Array.isArray(vindices) || !Array.isArray(weights) ||
+        vcounts.some(c => !Number.isSafeInteger(c) || c < 0) ||
+        2 * vcounts.reduce((sum,c) => sum+c,0) !== vindices.length) {
+        throw new Error('Invalid EpicFight skin: vcounts must describe exactly one joint/weight index pair per influence.');
     }
 
     const vertexWeights = {};
     let pointer = 0;
 
     for (let vertexIndex = 0; vertexIndex < vertexCount; vertexIndex++) {
-        const influenceCount = Math.max(0, Math.floor(Number(vcounts[vertexIndex]) || 0));
+        const influenceCount = vcounts[vertexIndex];
         const weightList = [];
 
         for (let i = 0; i < influenceCount; i++) {
-            if (pointer + 1 >= vindices.length) break;
-            const jointIndex = Math.floor(Number(vindices[pointer++]) || 0);
-            const weightIndex = Math.floor(Number(vindices[pointer++]) || 0);
+            const jointIndex = vindices[pointer++];
+            const weightIndex = vindices[pointer++];
+            if (!Number.isSafeInteger(jointIndex) || jointIndex < 0 || jointIndex >= jointNames.length ||
+                !Number.isSafeInteger(weightIndex) || weightIndex < 0 || weightIndex >= weights.length) {
+                throw new Error('Invalid skin joint/weight index for vertex ' + vertexIndex + '. Check the matching armature.');
+            }
             const boneName = jointNames[jointIndex];
-            const weight = Number(weights[weightIndex]) || 0;
-            if (!boneName || weight <= 0) continue;
+            const weight = weights[weightIndex];
+            if (!Number.isFinite(weight) || weight < 0 || weightList.some(entry => entry.boneName === boneName)) {
+                throw new Error('Invalid or duplicate skin influence for vertex ' + vertexIndex + '.');
+            }
+            if (weight === 0) continue;
             weightList.push({
                 boneName: boneName,
                 weight: weight
@@ -211,9 +258,9 @@ function buildEFMeshObjects(vertices, vertexWeights, fileName) {
     const normals = vertices.normals && Array.isArray(vertices.normals.array)
         ? vertices.normals.array.map(value => Number(value) || 0)
         : [];
-    const parts = vertices.parts && typeof vertices.parts === 'object'
-        ? vertices.parts
-        : { mesh: { stride: 3, count: 0, array: [] } };
+    const parts = Object.assign(Object.create(null), vertices.parts || {});
+    // The game reads indices as noGroups after reading the named parts.
+    if (vertices.indices) parts.noGroups = vertices.indices;
 
     const positionCount = Math.floor(positions.length / 3);
     const correctedPositions = new Array(positionCount);
@@ -237,7 +284,10 @@ function buildEFMeshObjects(vertices, vertexWeights, fileName) {
     const meshes = [];
 
     for (const [partName, partData] of Object.entries(parts)) {
-        if (!partData || !Array.isArray(partData.array) || partData.array.length < 9) continue;
+        if (!partData || !Array.isArray(partData.array) || partData.array.length % 9 !== 0) {
+            throw new Error('Invalid triangle indices in EpicFight part ' + partName);
+        }
+        if (!partData.array.length) continue;
 
         const localVertexMap = {};
         const localPositions = [];
@@ -299,6 +349,7 @@ function buildEFMeshObjects(vertices, vertexWeights, fileName) {
             meshes.push({
                 name: fileName + '_' + partName + '_Mesh',
                 partName: partName,
+                indexStream: !!vertices.indices && partName === 'noGroups',
                 positions: localPositions,
                 polygons: localPolygons,
                 vertexWeights: localVertexWeights
@@ -314,25 +365,30 @@ function convertEFMeshToBB(data, fileName) {
     const vertices = getEFMeshVertexContainer(data);
     const positionArray = getEFPackedArray(vertices.positions, 'vertices.positions');
     const vertexCount = Math.floor(positionArray.length / 3);
-    const jointNames = data && data.armature && Array.isArray(data.armature.joints)
-        ? data.armature.joints.map(name => String(name))
-        : [];
-    const vcounts = vertices.vcounts && Array.isArray(vertices.vcounts.array)
-        ? vertices.vcounts.array
-        : [];
-    const weights = vertices.weights && Array.isArray(vertices.weights.array)
-        ? vertices.weights.array
-        : [];
-    const vindices = vertices.vindices && Array.isArray(vertices.vindices.array)
-        ? vertices.vindices.array
-        : [];
-    const vertexWeights = buildEFVertexWeights(vertexCount, vcounts, vindices, weights, jointNames);
-    const bones = buildEFArmatureBones(data ? data.armature : null);
+    const bones = buildEFArmatureBones(data.armature);
+    const importedOrder = efValidateImportedJointTable(data.armature?.joints, bones);
+    const hasSkin = ['vcounts', 'weights', 'vindices'].some(k => k in vertices);
+    let jointNames = importedOrder;
+    let existingArmature = null;
+    if (hasSkin && !jointNames.length) {
+        const rigs = [];
+        function findRigs(nodes) { for (const n of nodes || []) { if (n instanceof Armature) rigs.push(n); findRigs(n.children); } }
+        findRigs(Project.outliner);
+        if (data.armature || rigs.length !== 1 || !rigs[0]._efJointOrder?.length) {
+            throw new Error('Skinned mesh requires its matching EpicFight armature.joints. Import the original armature into an empty project first, or use Mesh + Armature JSON.');
+        }
+        existingArmature = rigs[0];
+        // Only original slots have provenance; do not resolve indices against newly added bones.
+        jointNames = efGetMeshJointNames(existingArmature, getAllBoneNames(existingArmature)).slice(0, existingArmature._efJointOrder.length);
+    }
+    const vertexWeights = hasSkin ? buildEFVertexWeights(vertexCount, vertices.vcounts?.array,
+        vertices.vindices?.array, vertices.weights?.array, jointNames) : {};
     const meshes = buildEFMeshObjects(vertices, vertexWeights, String(fileName || 'EpicFightMesh'));
 
     return {
         meshes: meshes,
-        armature: { bones: bones },
+        armature: { bones: bones, jointOrder: importedOrder },
+        existingArmature, hasSkin,
         preserveBoneRotation: true,
         metadata: {
             vertexCount: vertexCount,
@@ -353,7 +409,7 @@ function convertEFArmatureToBB(data, fileName) {
     }
     return {
         meshes: [],
-        armature: { bones: bones },
+        armature: { bones: bones, jointOrder: efValidateImportedJointTable(armatureData.joints, bones) },
         preserveBoneRotation: true,
         metadata: {
             boneCount: bones.length,
@@ -368,8 +424,9 @@ function convertEFArmatureToBB(data, fileName) {
 
 function createBlockBenchFromImportData(importData, fileName) {
     let mesh = null;
-    let armature = null;
-    const boneMap = {};
+    let armature = importData.existingArmature || null;
+    const boneMap = Object.create(null);
+    if (armature) for (const bone of getDeformBones(armature)) boneMap[bone.name] = bone;
     // #region debug-point C:create-start
     debugReport('C', 'epicfight_export.js:createBlockBenchFromImportData', 'Create Blockbench start', {
         meshes: importData && importData.meshes ? importData.meshes.length : -1,
@@ -394,6 +451,7 @@ function createBlockBenchFromImportData(importData, fileName) {
         });
         // #endregion
         armature = new Armature({ name: fileName + '_Armature' }).addTo().init();
+        armature._efImportedRig = true; // Armature-only JSON can omit the optional joint order.
         // #region debug-point C:armature-after-create
         debugReport('C', 'epicfight_export.js:createBlockBenchFromImportData', 'Armature after create', {
             armatureName: armature && armature.name
@@ -497,6 +555,9 @@ function createBlockBenchFromImportData(importData, fileName) {
             }
             // #endregion
         }
+        if (importData.armature.jointOrder?.length) {
+            armature._efJointOrder = importData.armature.jointOrder.map(name => boneMap[name].uuid);
+        }
         // #region debug-point C:second-bone-pass-end
         debugReport('C', 'epicfight_export.js:createBlockBenchFromImportData', 'Bone second pass end', {
             secondPassCount: secondPassCount
@@ -525,6 +586,7 @@ function createBlockBenchFromImportData(importData, fileName) {
         }).addTo(armature || 'root').init();
         // Preserve the EF part independently from the Blockbench parent hierarchy.
         mesh._efPartName = geo.partName || 'noGroups';
+        mesh._efImportedSkin = !!importData.hasSkin;
         // Blockbench Mesh constructor creates a default cube when no vertices are provided.
         // Clear it before filling imported geometry, otherwise its faces get merged into the import.
         mesh.vertices = {};
@@ -589,6 +651,13 @@ function createBlockBenchFromImportData(importData, fileName) {
             // Keep the imported EF part on each face so later merge/split operations
             // can preserve part ownership even when the Mesh is reused.
             face._efPartName = geo.partName || mesh._efPartName || 'noGroups';
+            face._efIndices = !!geo.indexStream;
+            // Corner normals have no editable field on MeshFace. Keep them in rest-local
+            // space and retain a geometry signature; edits invalidate stale source normals.
+            if (polygon.normals?.length === faceKeys.length) {
+                face._efLoopNormals = {keys: faceKeys.slice(), points: faceKeys.map(k => mesh.vertices[k].slice()),
+                    values: polygon.normals.map(n => new THREE.Vector3().fromArray(n).applyQuaternion(EF_MATRIX_ROOT_AXIS_CORRECTION).toArray())};
+            }
             if (polygon.normalizedUvs) {
                 const texture = typeof face.getTexture === 'function' ? face.getTexture() : null;
                 const texW = texture && typeof texture.getUVWidth === 'function'
@@ -615,14 +684,23 @@ function createBlockBenchFromImportData(importData, fileName) {
 
         // Assign vertex weights (from top-level vertexWeights map, keyed by vertex index)
         const vw = geo.vertexWeights || importData.vertexWeights || {};
+        if (importData.existingArmature) {
+            // Legacy bare vertex keys apply to ALL meshes. Shadow them only on this
+            // mesh, without setVertexWeight deleting a different mesh's legacy binding.
+            const prefix = mesh.uuid.slice(0,6) + ':';
+            for (const bone of Object.values(boneMap)) for (const key of Object.keys(bone.vertex_weights || {})) {
+                if (Object.hasOwn(mesh.vertices, key)) bone.vertex_weights[prefix + key] = 0;
+            }
+        }
         if (Object.keys(vw).length > 0 && armature) {
             for (const [vIdx, weightList] of Object.entries(vw)) {
                 const vKey = 'v' + vIdx;
                 for (const w of weightList) {
                     const bone = boneMap[w.boneName];
-                    if (bone) {
-                        bone.setVertexWeight(mesh, vKey, w.weight);
-                    }
+                    if (!bone) throw new Error('Missing target bone for imported mesh: ' + w.boneName);
+                    if (importData.existingArmature && Object.hasOwn(bone.vertex_weights || {}, vKey)) {
+                        bone.vertex_weights[mesh.uuid.slice(0,6) + ':' + vKey] = w.weight;
+                    } else bone.setVertexWeight(mesh, vKey, w.weight);
                 }
             }
         }
@@ -693,15 +771,23 @@ function importEpicFightMesh() {
             try {
                 const baseName = file.name.replace(/\.json$/i, '');
                 const importData = convertEFMeshToBB(parsed, baseName);
-                createBlockBenchFromImportData(importData, baseName);
-                const meta = importData.metadata || {};
-                const weightInfo = meta.weightedVertexCount
-                    ? (' ' + meta.weightedVertexCount + ' weighted vertices.')
-                    : ' No vertex weights found.';
-                Blockbench.showToastNotification({
-                    text: tl('ef.msg.mesh_imported') + ': ' + file.name + ' (' + (meta.partCount || 0) + ' parts, ' + (meta.boneCount || 0) + ' bones).' + weightInfo,
-                    color: meta.boneCount ? 'green' : 'orange',
-                    icon: meta.boneCount ? 'check' : 'warning'
+                const finish = () => {
+                    createBlockBenchFromImportData(importData, baseName);
+                    const meta = importData.metadata;
+                    Blockbench.showToastNotification({
+                        text: tl('ef.msg.mesh_imported') + ': ' + file.name + ' (' + meta.partCount + ' parts, ' + meta.weightedVertexCount + ' weighted vertices).',
+                        color: 'green', icon: 'check'
+                    });
+                };
+                if (!importData.existingArmature) return finish();
+                // The mesh contains no skeleton identity: bounds checking alone cannot
+                // distinguish two different rigs with the same number of bones.
+                Blockbench.showMessageBox({title: 'EpicFight', icon: 'warning',
+                    message: '该文件只有数字骨骼索引。请确认当前骨架「' + importData.existingArmature.name + '」是导出此网格使用的原装骨架。\nThis mesh has no joint names. Use this original armature only if it matches the mesh.',
+                    buttons: ['绑定 / Bind', tl('dialog.cancel')], confirm: 0, cancel: 1
+                }, result => {
+                    if (result !== 0) return;
+                    try { finish(); } catch (e) { Blockbench.showMessageBox({title: tl('ef.err.mesh_import'), icon: 'error', message: e.message}); }
                 });
             } catch (e) {
                 Blockbench.showMessageBox({
@@ -965,7 +1051,35 @@ function getBoneRestEulerDegrees(bone) {
     return [0, 0, 0];
 }
 
-function transformToAnimationChannels(transform, bone, options) {
+// A collapsed axis is valid animation data (e.g. hiding a bone). Three's standard
+// decompose cannot recover a singular TRS. Keep the surviving columns; complete
+// a deterministic right-handed basis only for directions the matrix cannot encode.
+function decomposeEFAnimatedMatrix(matrix, pos, quat, scale) {
+    if (matrix.determinant() !== 0) {
+        matrix.decompose(pos, quat, scale);
+        quat.normalize(); // Rounded EF matrices need not be perfectly orthonormal.
+        return;
+    }
+    pos.setFromMatrixPosition(matrix);
+    const axes = [0, 1, 2].map(i => new THREE.Vector3().setFromMatrixColumn(matrix, i));
+    const lengths = axes.map(axis => axis.length());
+    scale.fromArray(lengths);
+    const valid = [0, 1, 2].filter(i => lengths[i] > 0);
+    if (!valid.length) { quat.identity(); return; }
+    valid.forEach(i => axes[i].divideScalar(lengths[i]));
+    if (valid.length === 1) {
+        const i = valid[0], axis = axes[i], j = (i + 1) % 3;
+        axes[j].set(Math.abs(axis.x) < 0.8 ? 1 : 0, Math.abs(axis.x) < 0.8 ? 0 : 1, 0);
+        axes[j].addScaledVector(axis, -axis.dot(axes[j])).normalize();
+        valid.push(j);
+    }
+    const k = [0,1,2].find(i => !valid.includes(i));
+    if (k === undefined) throw new Error('Singular animation matrix is not a rotation/scale transform.');
+    axes[k].crossVectors(axes[(k + 1) % 3], axes[(k + 2) % 3]).normalize();
+    quat.setFromRotationMatrix(new THREE.Matrix4().makeBasis(...axes)).normalize();
+}
+
+function transformToAnimationChannels(transform, bone, applyRootCorrection) {
     // keyframe 存储 euler(source) - euler(rest) (欧拉角相减).
     // Blockbench interpolate() (quaternion_interpolation=true) 流程:
     //   getFixed() = rest × setFromEuler(keyframe)  →  Q1
@@ -982,12 +1096,11 @@ function transformToAnimationChannels(transform, bone, options) {
         const pos = new THREE.Vector3();
         const quat = new THREE.Quaternion();
         const scale = new THREE.Vector3();
-        matrix.decompose(pos, quat, scale);
-        const isRootBone = !(bone && bone.parent instanceof ArmatureBone);
-        if (isRootBone) {
-            const rootAxisCorrection = (options && options.rootAxisCorrection) || EF_MATRIX_ROOT_AXIS_CORRECTION;
-            pos.applyQuaternion(rootAxisCorrection);
-            quat.premultiply(rootAxisCorrection);
+        decomposeEFAnimatedMatrix(matrix, pos, quat, scale);
+        // loadClipForAnimation corrects the first recognized track, not every parentless bone.
+        if (applyRootCorrection) {
+            pos.applyQuaternion(EF_MATRIX_ROOT_AXIS_CORRECTION);
+            quat.premultiply(EF_MATRIX_ROOT_AXIS_CORRECTION);
         }
         pos.multiplyScalar(GLTF_IMPORT_UNIT_SCALE);
         const sourceEuler = quaternionToEulerDegrees(quat);
@@ -1000,7 +1113,7 @@ function transformToAnimationChannels(transform, bone, options) {
         return {
             position: [roundNumber(deltaPos.x, 6), roundNumber(deltaPos.y, 6), roundNumber(deltaPos.z, 6)],
             rotation: deltaEuler,
-            scale: [1, 1, 1]
+            scale: toFixedArray(scale.toArray())
         };
     }
     if (transform && typeof transform === 'object') {
@@ -1014,7 +1127,7 @@ function transformToAnimationChannels(transform, bone, options) {
         ];
         // EpicFight ATTRIBUTES loc = rest local space delta, EpicFight 单位
         // 转换到 Blockbench parent space delta: loc × rest.rotation × GLTF_UNIT
-        // 与导出 decomposeAnimatedMatrixToEFAttributesTransform 对称
+        // 与导出 animatedComponentsToEFAttributes 对称
         const locArr = Array.isArray(transform.loc) ? transform.loc.map(v => Number(v) || 0) : [0, 0, 0];
         const locVec = new THREE.Vector3(locArr[0], locArr[1], locArr[2])
             .applyQuaternion(rest.rotation)
@@ -1094,7 +1207,6 @@ function importEpicFightAnimationData(data, fileName, animationNameOverride) {
     const coordEntry = animationEntries.find(isEpicFightCoordEntry) || null;
     const ignoreCoordForPreview = !!coordEntry;
     removeEpicFightCoordPreview(armature);
-    const coordPreview = null;
 
     ensureAnimateMode();
 
@@ -1116,24 +1228,23 @@ function importEpicFightAnimationData(data, fileName, animationNameOverride) {
     Animation.selected = animation;
     animation.selected = true;
 
-    // 保存 Coord 原始数据到 animation 属性, 供导出时根据目标格式转换输出
-    // Coord 骨骼存在于动画文件但不存在于 armature 文件, 导入时被跳过,
-    // 导出时需保留 (time + transform 数组), 并根据目标格式 (matrix/attributes) 转换
-    if (coordEntry) {
-        const coordTimes = Array.isArray(coordEntry.time) ? coordEntry.time.slice() : [];
-        const coordTransforms = Array.isArray(coordEntry.transform) ? coordEntry.transform.slice() : [];
-        animation._ef_coord_data = {
-            time: coordTimes,
-            transform: coordTransforms
-        };
-    } else {
-        animation._ef_coord_data = null;
-    }
+    // The loader consumes its root flag on Coord or the first known joint, even for
+    // ATTRIBUTES tracks. Keep their order with the raw Coord samples across .bbmodel saves.
+    const trackOrder = animationEntries.flatMap(entry => {
+        if (isEpicFightCoordEntry(entry)) return ['Coord'];
+        const bone = entry && entry.name && boneByName[String(entry.name).toLowerCase()];
+        return bone ? [bone.name] : [];
+    });
+    const coord = {
+        order: trackOrder,
+        time: coordEntry && Array.isArray(coordEntry.time) ? coordEntry.time.slice() : [],
+        transform: coordEntry && Array.isArray(coordEntry.transform) ? coordEntry.transform.slice() : []
+    };
+    animation._ef_coord_data = coord;
 
     const createdKeyframes = [];
     const missingBones = [];
-    let coordBasePosition = null;
-    let maxTime = 0;
+    let maxTime = coord.time.reduce((end, t) => Math.max(end, Number(t) || 0), 0);
 
     // Pre-create all animators upfront to avoid lazy initialization in the main loop
     for (const entry of animationEntries) {
@@ -1164,25 +1275,6 @@ function importEpicFightAnimationData(data, fileName, animationNameOverride) {
     }
 
     try {
-        if (coordEntry && coordPreview) {
-            const coordTimes = Array.isArray(coordEntry.time) ? coordEntry.time : [];
-            const coordTransforms = Array.isArray(coordEntry.transform) ? coordEntry.transform : [];
-            const coordCount = Math.min(coordTimes.length, coordTransforms.length);
-            const coordAnimator = animation.getBoneAnimator(coordPreview);
-            const coordBaseMatrix = coordCount ? parseEFMatrix(coordTransforms[0]) : null;
-            coordBasePosition = coordBaseMatrix
-                ? getMatrixTranslation(coordBaseMatrix).applyQuaternion(EF_MATRIX_ROOT_AXIS_CORRECTION).multiplyScalar(GLTF_IMPORT_UNIT_SCALE)
-                : null;
-            if (coordAnimator && coordBasePosition) {
-                for (let i = 0; i < coordCount; i++) {
-                    const time = roundNumber(Number(coordTimes[i]) || 0, 4);
-                    const position = getCoordPreviewPositionFromMatrix(parseEFMatrix(coordTransforms[i]), coordBasePosition);
-                    createdKeyframes.push(createTransformKeyframe(coordAnimator, 'position', time, position));
-                    if (time > maxTime) maxTime = time;
-                }
-            }
-        }
-
         // Batch keyframe creation: direct Keyframe construction is much faster than per-keyframe createKeyframe calls
         const perAnimatorKeyframes = {};
 
@@ -1204,31 +1296,23 @@ function importEpicFightAnimationData(data, fileName, animationNameOverride) {
             if (!animator) continue;
 
             if (!perAnimatorKeyframes[animator.uuid]) {
-                perAnimatorKeyframes[animator.uuid] = { animator: animator, positions: [], rotations: [] };
+                perAnimatorKeyframes[animator.uuid] = { animator, position: [], rotation: [], scale: [] };
             }
             const target = perAnimatorKeyframes[animator.uuid];
             let prevRot = null;
 
             for (let i = 0; i < count; i++) {
                 const t = roundNumber(Number(times[i]) || 0, 4);
-                const channels = transformToAnimationChannels(transforms[i], bone, {});
+                const channels = transformToAnimationChannels(transforms[i], bone, trackOrder[0] === bone.name);
                 if (prevRot) {
                     channels.rotation = unwrapEulerDegrees(prevRot, channels.rotation);
                 }
                 prevRot = channels.rotation.slice();
 
-                target.positions.push({
-                    t: t,
-                    x: roundNumber(channels.position[0], 6),
-                    y: roundNumber(channels.position[1], 6),
-                    z: roundNumber(channels.position[2], 6)
-                });
-                target.rotations.push({
-                    t: t,
-                    x: roundNumber(channels.rotation[0], 6),
-                    y: roundNumber(channels.rotation[1], 6),
-                    z: roundNumber(channels.rotation[2], 6)
-                });
+                for (const channel of ['position', 'rotation', 'scale']) {
+                    const [x, y, z] = channels[channel];
+                    target[channel].push({channel, time: t, x, y, z});
+                }
                 if (t > maxTime) maxTime = t;
             }
         }
@@ -1244,41 +1328,22 @@ function importEpicFightAnimationData(data, fileName, animationNameOverride) {
         for (const uuid of animatorUuids) {
             const entry = perAnimatorKeyframes[uuid];
             const animator = entry.animator;
-            if (!animator.position) animator.position = [];
-            if (!animator.rotation) animator.rotation = [];
-
-            // 先在临时数组中构建所有 Keyframe 对象, 再一次性 push
-            const posKfs = entry.positions.map(function(pos) {
-                return new Blockbench.Keyframe({
-                    channel: 'position',
-                    x: pos.x, y: pos.y, z: pos.z,
-                    time: pos.t
-                }, null, animator);
-            });
-            const rotKfs = entry.rotations.map(function(rot) {
-                return new Blockbench.Keyframe({
-                    channel: 'rotation',
-                    x: rot.x, y: rot.y, z: rot.z,
-                    time: rot.t
-                }, null, animator);
-            });
-
-            // 批量 push: 每个通道只触发 1 次 Vue 响应式更新
-            if (posKfs.length) animator.position.push.apply(animator.position, posKfs);
-            if (rotKfs.length) animator.rotation.push.apply(animator.rotation, rotKfs);
-            createdKeyframes.push.apply(createdKeyframes, posKfs);
-            createdKeyframes.push.apply(createdKeyframes, rotKfs);
-
-            animator.position.sort((a, b) => a.time - b.time);
-            animator.rotation.sort((a, b) => a.time - b.time);
             if (!animator._efInterpPtr) animator._efInterpPtr = {};
-            animator._efInterpPtr.position = 0;
-            animator._efInterpPtr.rotation = 0;
+            for (const channel of ['position', 'rotation', 'scale']) {
+                // No benefit in adding a constant identity channel, but when scale does
+                // change keep its identity keys too (they define the interpolation).
+                if (channel === 'scale' && entry.scale.every(k => k.x === 1 && k.y === 1 && k.z === 1)) continue;
+                const frames = entry[channel].map(data => new Blockbench.Keyframe(data, null, animator));
+                if (!animator[channel]) animator[channel] = [];
+                animator[channel].push(...frames);
+                createdKeyframes.push(...frames);
+                animator[channel].sort((a, b) => a.time - b.time);
+                animator._efInterpPtr[channel] = 0;
+            }
             animator.addToTimeline();
         }
 
-        if (!createdKeyframes.length) {
-            animation.remove(false, false);
+        if (!createdKeyframes.length && !coord.time.length) {
             throw new Error('No matching animation keyframes could be imported for the current armature.');
         }
 
@@ -1299,7 +1364,7 @@ function importEpicFightAnimationData(data, fileName, animationNameOverride) {
         missingBones: missingBones,
         keyframeCount: createdKeyframes.length,
         fps: fps,
-        hasCoordPreview: !!coordEntry,
+        hasCoordPreview: false,
         ignoredCoord: ignoreCoordForPreview,
         needPreview: true
     };
@@ -1512,19 +1577,54 @@ function getAllElements() {
     return elements;
 }
 
-// Must match CubeFace.getVertexIndices() and THREE.BoxGeometry's four UV slots.
+// Slots in Blockbench BufferGeometry.setShape(): top-left/right, bottom-left/right.
+// CubeFace.getVertexIndices() is perimeter order, NOT this UV/index buffer order.
 var CUBE_FACE_DEFS = {
-    north: { corners: [1, 4, 6, 3] },
-    east:  { corners: [0, 1, 3, 2] },
-    south: { corners: [5, 0, 2, 7] },
-    west:  { corners: [4, 5, 7, 6] },
-    up:    { corners: [4, 1, 0, 5] },
-    down:  { corners: [7, 2, 3, 6] }
+    north: { corners: [1, 4, 3, 6] },
+    east:  { corners: [0, 1, 2, 3] },
+    south: { corners: [5, 0, 7, 2] },
+    west:  { corners: [4, 5, 6, 7] },
+    up:    { corners: [4, 1, 5, 0] },
+    down:  { corners: [7, 2, 6, 3] }
 };
 
-function getCubeCorners(cube) {
-    var from = cube.from;
-    var to = cube.to;
+// Model space excluding the animated preview, scene offsets, gizmos and skin deformation.
+// Groups use absolute pivots; ArmatureBone origins and Mesh vertices are parent/local.
+function efMeshRestMatrix(node, cache = new Map()) {
+    if (!node || typeof node !== 'object') return new THREE.Matrix4();
+    if (cache.has(node)) return cache.get(node);
+    const parent = (typeof Format === 'undefined' || Format.bone_rig !== false || node instanceof ArmatureBone)
+        && node.parent && typeof node.parent === 'object' ? node.parent : null;
+    const pos = new THREE.Vector3().fromArray(node.origin || [0, 0, 0]);
+    const scale = new THREE.Vector3(1, 1, 1);
+    let rotation = node.rotation || [0, 0, 0];
+    if (node instanceof Armature) { pos.set(0,0,0); rotation = [0,0,0]; }
+    else if (!(node instanceof ArmatureBone) && parent && (parent.getTypeBehavior?.('use_absolute_position') ?? (parent instanceof Group))) {
+        pos.sub(new THREE.Vector3().fromArray(parent.origin));
+    }
+    if (node instanceof Cube && node.rescale && typeof Format !== 'undefined' && Format.rotate_cubes) {
+        const f = rotation.map(a => { a = Math.abs(a); return 1 / Math.cos(THREE.MathUtils.degToRad(a > 45 ? 90-a : a)); });
+        scale.set(f[1]*f[2], f[0]*f[2], f[0]*f[1]);
+    } else if (node.getTypeBehavior?.('scalable') && Array.isArray(node.scale)) scale.fromArray(node.scale);
+    // Mesh sets up a THREE.Mesh with its default XYZ Euler order; other node types
+    // generally use Format.euler_order. Order is structural, not animation pose data.
+    const order = node.scene_object?.rotation?.order || (node instanceof Blockbench.Mesh ? 'XYZ' : getEulerOrder());
+    const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(...rotation.map(v => THREE.MathUtils.degToRad(v)), order));
+    const matrix = new THREE.Matrix4().compose(pos, q, scale);
+    if (parent) matrix.premultiply(efMeshRestMatrix(parent, cache));
+    cache.set(node, matrix);
+    return matrix;
+}
+
+function getCubeCorners(cube, restMatrix) {
+    const from = cube.from.slice(), to = cube.to.slice();
+    const size = typeof cube.size === 'function' ? cube.size() : to.map((v, i) => v - from[i]);
+    for (let i = 0; i < 3; i++) {
+        const center = from[i] + size[i] / 2;
+        const half = (size[i] / 2 + (cube.inflate || 0)) * (cube.stretch?.[i] ?? 1);
+        from[i] = center - half;
+        to[i] = center + half;
+    }
     // 索引与应用对象变换前的 Cube.getGlobalVertexPositions() 一致。
     var corners = [
         [to[0],   to[1],   to[2]],
@@ -1537,24 +1637,9 @@ function getCubeCorners(cube) {
         [from[0], from[1], to[2]]
     ];
 
-    var rotation = cube.rotation;
-    if (rotation && (rotation[0] || rotation[1] || rotation[2])) {
-        var origin = cube.origin || [(from[0] + to[0]) / 2, (from[1] + to[1]) / 2, (from[2] + to[2]) / 2];
-        var euler = new THREE.Euler(
-            THREE.MathUtils.degToRad(rotation[0] || 0),
-            THREE.MathUtils.degToRad(rotation[1] || 0),
-            THREE.MathUtils.degToRad(rotation[2] || 0),
-            getEulerOrder()
-        );
-        var quat = new THREE.Quaternion().setFromEuler(euler);
-        for (var i = 0; i < corners.length; i++) {
-            var v = new THREE.Vector3(corners[i][0] - origin[0], corners[i][1] - origin[1], corners[i][2] - origin[2]);
-            v.applyQuaternion(quat);
-            corners[i] = [v.x + origin[0], v.y + origin[1], v.z + origin[2]];
-        }
-    }
-
-    return corners;
+    const origin = new THREE.Vector3().fromArray(cube.origin || [0,0,0]);
+    const matrix = restMatrix || efMeshRestMatrix(cube);
+    return corners.map(p => new THREE.Vector3().fromArray(p).sub(origin).applyMatrix4(matrix).toArray());
 }
 
 function getArmature() {
@@ -1606,7 +1691,6 @@ function getEulerOrder() {
 const EF_MATRIX_ROOT_AXIS_CORRECTION = new THREE.Quaternion().setFromEuler(
     new THREE.Euler(-Math.PI / 2, 0, 0, 'XYZ')
 );
-const EF_COORD_FILE_ROOT_AXIS_CORRECTION = new THREE.Quaternion();
 
 function getExportFps() {
     if (Animation && Animation.selected) {
@@ -1697,12 +1781,7 @@ function decomposeBoneLocalRestMatrixToEFTransform(matrix, bone) {
     };
 }
 
-function decomposeAnimatedMatrixToEFAttributesTransform(matrix, bone) {
-    const pos = new THREE.Vector3();
-    const quat = new THREE.Quaternion();
-    const scale = new THREE.Vector3();
-    matrix.decompose(pos, quat, scale);
-
+function animatedComponentsToEFAttributes(pos, quat, scale, bone) {
     const rest = getBoneRestTransform(bone);
     const deltaQuat = rest.rotation.clone().invert().multiply(quat).normalize();
 
@@ -1756,7 +1835,7 @@ function getBoneLocalRestMatrix(bone) {
     return composeTransformMatrix(bone.origin || [0, 0, 0], bone.rotation || [0, 0, 0], [1, 1, 1]);
 }
 
-function getBoneAnimatedLocalMatrixAtTime(bone, animator, time) {
+function getBoneAnimatedComponentsAtTime(bone, animator, time) {
     const rest = getBoneRestTransform(bone);
     const position = sampleAnimatorChannel(animator, time, 'position', [0, 0, 0]);
     const scale = sampleAnimatorChannel(animator, time, 'scale', [1, 1, 1]);
@@ -1784,19 +1863,11 @@ function getBoneAnimatedLocalMatrixAtTime(bone, animator, time) {
         getEulerOrder()
     ));
 
-    return new THREE.Matrix4().compose(
-        new THREE.Vector3(
-            rest.position.x + position[0],
-            rest.position.y + position[1],
-            rest.position.z + position[2]
-        ),
-        sourceQuat,
-        new THREE.Vector3(
-            scale[0] === undefined ? 1 : scale[0],
-            scale[1] === undefined ? 1 : scale[1],
-            scale[2] === undefined ? 1 : scale[2]
-        )
-    );
+    return {
+        position: rest.position.clone().add(new THREE.Vector3().fromArray(position)),
+        rotation: sourceQuat,
+        scale: new THREE.Vector3().fromArray(scale)
+    };
 }
 
 // 直接读取 keyframe 时间点的原始 offset 旋转值, 绕过 interpolate 的欧拉角转换
@@ -1805,31 +1876,31 @@ function getRawKeyframeRotationAtTime(animator, time) {
     const epsilon = 1e-4;
     for (const kf of animator.rotation) {
         if (Math.abs(kf.time - time) <= epsilon) {
-            return [
-                Number(kf.calc('x', 0)) || 0,
-                Number(kf.calc('y', 0)) || 0,
-                Number(kf.calc('z', 0)) || 0
-            ];
+            // A matched quaternion key may encode a rest-local rotation. The host
+            // interpolator converts that key back to its displayed Euler offset.
+            if (kf.ef_visual_rotation) return null;
+            return withAnimationSampleTime(time, () => ['x', 'y', 'z'].map(axis => Number(kf.calc(axis, 0)) || 0));
         }
     }
     return null;
+}
+
+function withAnimationSampleTime(time, sample) {
+    // Animation.time is a getter derived from Timeline.time, not a writable cursor.
+    const previous = Timeline.time;
+    try {
+        Timeline.time = time;
+        return sample();
+    } finally {
+        Timeline.time = previous;
+    }
 }
 
 function sampleAnimatorChannel(animator, time, channel, fallback) {
     if (!animator || !animator[channel] || !animator[channel].length) {
         return fallback.slice();
     }
-    const previousTimelineTime = (typeof Timeline !== 'undefined' && Timeline) ? Timeline.time : 0;
-    const previousTime = animator.animation.time;
-    if (typeof Timeline !== 'undefined' && Timeline) {
-        Timeline.time = time;
-    }
-    animator.animation.time = time;
-    let result = animator.interpolate(channel, false);
-    animator.animation.time = previousTime;
-    if (typeof Timeline !== 'undefined' && Timeline) {
-        Timeline.time = previousTimelineTime;
-    }
+    const result = withAnimationSampleTime(time, () => animator.interpolate(channel, false));
     if (!Array.isArray(result)) {
         return fallback.slice();
     }
@@ -1979,8 +2050,10 @@ function convertBlockbenchNormalToEF(normal) {
 function buildMeshExportPayload() {
     const armature = getArmature();
     const deformBones = armature ? getDeformBones(armature) : [];
-    const boneNames = deformBones.map(b => b.name);
-    const fallbackBoneName = boneNames.includes('Root') ? 'Root' : (boneNames[0] || 'Root');
+    const boneNames = efGetMeshJointNames(armature, deformBones.map(b => b.name));
+    const jointIndex = new Map(boneNames.map((name,i) => [name,i]));
+    if (jointIndex.size !== boneNames.length) throw new Error('EpicFight skin cannot reference duplicate bone names.');
+    const fallbackBoneName = boneNames.includes('Root') ? 'Root' : boneNames[0];
 
     const elements = getAllElements();
     if (!elements.length) {
@@ -1996,7 +2069,9 @@ function buildMeshExportPayload() {
     const vcounts = [];
     const weights = [];
     const vindices = [];
-    const parts = {};
+    const parts = Object.create(null);
+    const restMatrices = new Map();
+    let useUngroupedIndices = false;
     const uvList = [];
     const normalList = [];
     const uvMap = {};
@@ -2018,15 +2093,9 @@ function buildMeshExportPayload() {
     }
 
     function pushWeightEntry(boneName, w) {
-        const bi = boneNames.indexOf(boneName);
-        vindices.push(bi >= 0 ? bi : 0);
-        vindices.push(ensureWeight(w));
-    }
-
-    function pushVcountsForVertices(count, vcVal) {
-        for (var vi = 0; vi < count; vi++) {
-            vcounts.push(vcVal);
-        }
+        const bi = jointIndex.get(boneName);
+        if (bi === undefined) throw new Error('Mesh references a bone outside the exported armature: ' + boneName);
+        vindices.push(bi, ensureWeight(w));
     }
 
     function pushTriangleToParts(partName, vi, uvIdx, normalIdx) {
@@ -2052,8 +2121,14 @@ function buildMeshExportPayload() {
 
     for (const element of elements) {
         var currentPart = getPartNameForElement(element);
+        const restMatrix = efMeshRestMatrix(element, restMatrices);
+        let owner = element.parent;
+        while (owner && typeof owner === 'object' && !(owner instanceof Armature)) owner = owner.parent;
+        if ((owner instanceof Armature && owner !== armature) || (element._efImportedSkin && !(owner instanceof Armature))) {
+            throw new Error('Skinned mesh must belong to the single armature used for export: ' + element.name);
+        }
         if (element instanceof Cube) {
-            var corners = getCubeCorners(element);
+            var corners = getCubeCorners(element, restMatrix);
             var faceNames = ['north', 'south', 'east', 'west', 'up', 'down'];
 
             for (var fi = 0; fi < faceNames.length; fi++) {
@@ -2117,8 +2192,10 @@ function buildMeshExportPayload() {
 
                 var parentBone = findParentBoneForElement(element);
                 var weightBoneName = parentBone ? parentBone.name : fallbackBoneName;
-                pushWeightEntry(weightBoneName, 1.0);
-                pushVcountsForVertices(4, 1);
+                if (boneNames.length) for (let corner = 0; corner < 4; corner++) {
+                    pushWeightEntry(weightBoneName, 1);
+                    vcounts.push(1);
+                }
             }
             continue;
         }
@@ -2128,12 +2205,14 @@ function buildMeshExportPayload() {
         vkeys.sort();
 
         for (const key of vkeys) {
-            const pos = convertBlockbenchPositionToEF(element.vertices[key]);
+            const world = new THREE.Vector3().fromArray(element.vertices[key]).applyMatrix4(restMatrix);
+            const pos = convertBlockbenchPositionToEF(world.toArray());
             positions.push(pos[0], pos[1], pos[2]);
 
             vkeyToIdx[key] = vertexIdx;
             vertexIdx++;
 
+            if (!boneNames.length) continue; // Static geometry, no synthetic joint 0.
             let vcVal = 0;
             const pairs = [];
             let total = 0;
@@ -2146,26 +2225,27 @@ function buildMeshExportPayload() {
                 }
             }
 
-            if (pairs.length === 0) {
+            if (pairs.length === 0 && !element._efImportedSkin) {
                 total = 1.0;
                 pairs.push({ name: fallbackBoneName, weight: 1.0 });
             }
 
-            const norm = 1.0 / total;
+            const norm = total > 0 ? 1.0 / total : 0;
             for (const p of pairs) {
                 const wn = Math.round(p.weight * norm * 1e4) / 1e4;
-                const bi = boneNames.indexOf(p.name);
-                vindices.push(bi >= 0 ? bi : 0);
-                vindices.push(ensureWeight(wn));
+                pushWeightEntry(p.name, wn);
                 vcVal++;
             }
             vcounts.push(vcVal);
         }
 
         const faces = Object.values(element.faces || {});
+        const normalMatrix = new THREE.Matrix3().getNormalMatrix(restMatrix);
+        const smoothNormals = element.shading === 'smooth' && element.calculateNormals?.();
 
         for (const face of faces) {
             const facePart = getPartNameForMeshFace(face, element);
+            if (face._efIndices && facePart === 'noGroups') useUngroupedIndices = true;
             let verts = getFaceVertices(face);
             if (verts.length < 3) continue;
 
@@ -2181,6 +2261,13 @@ function buildMeshExportPayload() {
                 }
             }
 
+            const stored = face._efLoopNormals;
+            const first = stored?.keys?.indexOf(verts[0]) ?? -1;
+            const keepNormals = first >= 0 && stored.keys.length === verts.length && verts.every((k, i) => {
+                const j = (first+i) % verts.length;
+                return stored.keys[j] === k && stored.points?.[j]?.every((v,a) => Math.abs(v-element.vertices[k][a]) < 1e-6)
+                    && stored.values?.[j]?.length === 3;
+            });
             for (const tri of tris) {
                 const p0 = element.vertices[tri[0]];
                 const p1 = element.vertices[tri[1]];
@@ -2189,11 +2276,11 @@ function buildMeshExportPayload() {
                 const normal = typeof face.getNormal === 'function'
                     ? face.getNormal(true).map(v => Number(v) || 0)
                     : computeFaceNormal(p0, p1, p2);
-                const efNormal = convertBlockbenchNormalToEF(normal);
-
                 const faceUVSize = getFaceUVSize(face);
 
                 for (const vkey of tri) {
+                    const sourceNormal = (keepNormals && stored.values[stored.keys.indexOf(vkey)]) || smoothNormals?.[vkey] || normal;
+                    const efNormal = convertBlockbenchNormalToEF(new THREE.Vector3().fromArray(sourceNormal).applyNormalMatrix(normalMatrix).toArray());
                     const vi = vkeyToIdx[vkey];
                     const rawUv = (face.uv && face.uv[vkey]) ? face.uv[vkey] : [0, 0];
                     // MeshFace UV 也是顶部原点；必须使用该面的 texture UV 尺寸。
@@ -2237,10 +2324,11 @@ function buildMeshExportPayload() {
         meshData.vindices = createArrayDict(1, vindices);
     }
 
-    meshData.parts = {};
+    meshData.parts = Object.create(null);
     for (const [name, arr] of Object.entries(parts)) {
         if (arr.length > 0) {
-            meshData.parts[name] = createArrayDict(3, arr);
+            if (useUngroupedIndices && name === 'noGroups') meshData.indices = createArrayDict(3, arr);
+            else meshData.parts[name] = createArrayDict(3, arr);
         }
     }
 
@@ -2299,7 +2387,7 @@ function buildArmatureExportPayloadWithFormat(exportFormat = 'attributes') {
 
     const payload = {
         armature: {
-            joints: boneNames,
+            joints: efGetMeshJointNames(armature, boneNames),
             hierarchy: hierarchy
         },
         fps: getExportFps()
@@ -2377,10 +2465,28 @@ function optimizeAnimationKeyframes(animationData) {
     return totalRemoved;
 }
 
+function encodeAnimationMatrix(pose, applyRootCorrection) {
+    const m = pose.clone();
+    const e = m.elements;
+    e[12] /= GLTF_IMPORT_UNIT_SCALE;
+    e[13] /= GLTF_IMPORT_UNIT_SCALE;
+    e[14] /= GLTF_IMPORT_UNIT_SCALE;
+    if (applyRootCorrection) {
+        m.premultiply(new THREE.Matrix4().makeRotationFromQuaternion(EF_MATRIX_ROOT_AXIS_CORRECTION.clone().invert()));
+    }
+    return matrixToEFArray(m);
+}
+
 function buildAnimationData(anim, exportFormat, optimizeKeyframes, armature) {
-    const boneNames = getAllBoneNames(armature);
     const deformBones = getDeformBones(armature);
-    const dopeSheet = {};
+    const coord = anim._ef_coord_data;
+    const hasCoord = !!(coord && Array.isArray(coord.time) && coord.time.length);
+    const available = deformBones.map(b => b.name).filter(name => !(hasCoord && name === 'Coord'));
+    if (hasCoord) available.push('Coord');
+    const order = new Set((coord && Array.isArray(coord.order) ? coord.order : []).filter(name => available.includes(name)));
+    available.forEach(name => order.add(name));
+    const firstTrack = order.values().next().value;
+    const dopeSheet = Object.create(null);
     const timeline = new Set();
 
     for (const bone of deformBones) {
@@ -2400,31 +2506,33 @@ function buildAnimationData(anim, exportFormat, optimizeKeyframes, armature) {
     }
 
     const sortedTimeline = Array.from(timeline).sort((a, b) => a - b);
-    if (!sortedTimeline.length) return null;
+    if (!sortedTimeline.length && !hasCoord) return null;
     const lastTime = sortedTimeline[sortedTimeline.length - 1];
 
-    const previousTime = anim.time;
     for (const bone of deformBones) {
         const animator = anim.getBoneAnimator(bone);
+        // A reloaded ArmatureBoneAnimator may not have its interpolation target yet.
+        if (animator && animator.quaternion_interpolation && !animator.group) animator.group = bone;
         const boneSheet = dopeSheet[bone.name];
-        const restLocalMatrix = getBoneLocalRestMatrix(bone);
-        const restLocalInverse = restLocalMatrix.clone().invert();
         for (const time of sortedTimeline) {
             if (!(boneSheet.keyedTimes.has(time) || time === 0 || time === lastTime)) {
                 continue;
             }
-            let localPoseMatrix = getBoneAnimatedLocalMatrixAtTime(bone, animator, time);
+            const pose = getBoneAnimatedComponentsAtTime(bone, animator, time);
             boneSheet.time.push(roundNumber(time, 4));
             boneSheet.transform.push(exportFormat === 'matrix'
-                ? localPoseMatrixToEFMatrixArray(localPoseMatrix, bone)
-                : decomposeAnimatedMatrixToEFAttributesTransform(localPoseMatrix, bone)
+                ? encodeAnimationMatrix(new THREE.Matrix4().compose(pose.position, pose.rotation, pose.scale), firstTrack === bone.name)
+                : animatedComponentsToEFAttributes(pose.position, pose.rotation, pose.scale, bone)
             );
         }
     }
-    anim.time = previousTime;
 
     const output = [];
-    for (const bname of boneNames) {
+    for (const bname of order) {
+        if (hasCoord && bname === 'Coord') {
+            output.push({name: 'Coord', time: coord.time.slice(), transform: convertCoordTransforms(coord.transform, exportFormat)});
+            continue;
+        }
         const data = dopeSheet[bname];
         if (!data || !data.time.length) continue;
         output.push({
@@ -2437,22 +2545,10 @@ function buildAnimationData(anim, exportFormat, optimizeKeyframes, armature) {
     if (!output.length) return null;
 
     if (optimizeKeyframes) {
-        const removed = optimizeAnimationKeyframes(output);
+        const removed = optimizeAnimationKeyframes(hasCoord ? output.filter(track => track.name !== 'Coord') : output);
         if (removed > 0) {
             console.log('[EpicFight] Optimized ' + removed + ' redundant keyframe(s) in ' + anim.name);
         }
-    }
-
-    // 追加 Coord 条目 (Coord 骨骼不存在于 armature, 导入时保存原始数据, 导出时根据目标格式转换)
-    // Coord 是 root bone (无 parent), EpicFight 加载时会应用 BLENDER_TO_MINECRAFT_COORD (左乘)
-    // 但 Coord 数据本身已经是 EpicFight 原始格式, 转换时不需要应用 rootAxisCorrection (仅格式转换, 不涉及坐标系)
-    if (anim._ef_coord_data && anim._ef_coord_data.time && anim._ef_coord_data.time.length) {
-        const coordOutput = convertCoordTransforms(anim._ef_coord_data.transform, exportFormat);
-        output.push({
-            name: 'Coord',
-            time: anim._ef_coord_data.time.slice(),
-            transform: coordOutput
-        });
     }
 
     return output;
@@ -2462,6 +2558,9 @@ function buildAnimationData(anim, exportFormat, optimizeKeyframes, armature) {
 // 输入可能是 matrix 数组 (16 数字) 或 attributes 对象 ({loc, rot, sca})
 function convertCoordTransforms(transforms, targetFormat) {
     if (!Array.isArray(transforms)) return [];
+    // loadClipForAnimation always decodes Coord with identity bind and rootCorrection=true.
+    const axis = new THREE.Matrix4().makeRotationFromQuaternion(EF_MATRIX_ROOT_AXIS_CORRECTION);
+    const inverseAxis = axis.clone().invert();
     const result = [];
     for (const t of transforms) {
         const isMatrix = Array.isArray(t);
@@ -2472,23 +2571,7 @@ function convertCoordTransforms(transforms, targetFormat) {
                 result.push(t);
             } else if (isAttributes) {
                 // attributes -> matrix
-                const rotArr = Array.isArray(t.rot) ? t.rot : [1, 0, 0, 0];
-                const locArr = Array.isArray(t.loc) ? t.loc : [0, 0, 0];
-                const scaArr = Array.isArray(t.sca) ? t.sca : [1, 1, 1];
-                const quat = new THREE.Quaternion(
-                    -(Number(rotArr[1]) || 0),
-                    -(Number(rotArr[2]) || 0),
-                    -(Number(rotArr[3]) || 0),
-                    rotArr[0] === undefined ? 1 : (Number(rotArr[0]) || 0)
-                );
-                const pos = new THREE.Vector3(Number(locArr[0]) || 0, Number(locArr[1]) || 0, Number(locArr[2]) || 0);
-                const scale = new THREE.Vector3(
-                    scaArr[0] === undefined ? 1 : Number(scaArr[0]) || 0,
-                    scaArr[1] === undefined ? 1 : Number(scaArr[1]) || 0,
-                    scaArr[2] === undefined ? 1 : Number(scaArr[2]) || 0
-                );
-                const m = new THREE.Matrix4().compose(pos, quat, scale);
-                result.push(matrixToEFArray(m));
+                result.push(matrixToEFArray(parseEFTransformMatrix(t).premultiply(inverseAxis)));
             } else {
                 result.push(t);
             }
@@ -2498,12 +2581,12 @@ function convertCoordTransforms(transforms, targetFormat) {
                 // 原样保留
                 result.push(t);
             } else if (isMatrix) {
-                // matrix -> attributes
-                const m = parseEFMatrix(t);
+                // matrix -> attributes (already in runtime space)
+                const m = parseEFMatrix(t).premultiply(axis);
                 const pos = new THREE.Vector3();
                 const quat = new THREE.Quaternion();
                 const scale = new THREE.Vector3();
-                m.decompose(pos, quat, scale);
+                decomposeEFAnimatedMatrix(m, pos, quat, scale);
                 result.push({
                     loc: toFixedArray([pos.x, pos.y, pos.z]),
                     rot: quaternionToEFAttributesArray(quat),
@@ -2515,6 +2598,41 @@ function convertCoordTransforms(transforms, targetFormat) {
         }
     }
     return result;
+}
+
+// Mode keys live on an editing clip, never on a shared armature/controller.
+function efHasChainModeData(clip) {
+    return !!clip?.ef_fk_ik_edit?.chains;
+}
+
+function efClipChainModeKeys(clip, controller) {
+    const keys = clip?.ef_fk_ik_edit?.chains?.[controller?.uuid];
+    return Array.isArray(keys) ? keys : null;
+}
+function efClipHasIK(clip, controller) {
+    const keys = efClipChainModeKeys(clip, controller);
+    const implicitIK = controller.ef_ik.enabled !== false && (!keys?.length || keys[0].time > 0);
+    return implicitIK || !!keys?.some(k => k.mode === 'ik');
+}
+function hasUnbakedAnimationDrivers(armature, animations = [Animation.selected]) {
+    const bones = getDeformBones(armature);
+    if (bones.some(bone => Array.isArray(bone.ef_constraints) && bone.ef_constraints.some(constraint => constraint && constraint.enabled !== false))) return true;
+    const boneIds = new Set(bones.map(bone => bone.uuid));
+    return typeof NullObject !== 'undefined' && Array.isArray(NullObject.all) && NullObject.all.some(node => node.ef_ik && node.ef_ik.role === 'target' && boneIds.has(node.ef_ik.target) && animations.some(clip => efClipHasIK(clip, node)));
+}
+
+function warnUnbakedAnimationDrivers(armature, animations, proceed) {
+    if (!armature || !animations || !animations.length || !hasUnbakedAnimationDrivers(armature, animations)) return proceed();
+    Blockbench.showMessageBox({
+        title: tl('ef.warn.unbaked_title'),
+        icon: 'warning',
+        message: tl('ef.warn.unbaked_message'),
+        buttons: [tl('ef.warn.export_anyway'), tl('dialog.cancel')],
+        confirm: 0,
+        cancel: 1
+    }, result => {
+        if (result === 0) proceed();
+    });
 }
 
 function exportAnimationJson(exportFormat, optimizeKeyframes) {
@@ -2581,21 +2699,21 @@ function exportAnimationBatchJson(exportFormat, optimizeKeyframes) {
     const skipped = [];
     const originalSelected = Animation.selected;
 
-    for (const anim of anims) {
-        Animation.selected = anim;
-        const output = buildAnimationData(anim, exportFormat, optimizeKeyframes, armature);
-        if (!output) {
-            skipped.push(anim.name);
-            continue;
+    try {
+        for (const anim of anims) {
+            Animation.selected = anim;
+            const output = buildAnimationData(anim, exportFormat, optimizeKeyframes, armature);
+            if (!output) {
+                skipped.push(anim.name);
+                continue;
+            }
+            const entry = { animation: output, fps: getAnimationFps(anim) };
+            if (exportFormat !== 'matrix') entry.format = 'attributes';
+            results.push({ name: anim.name, json: stringifyEpicFightJson(entry) });
         }
-        const entry = { animation: output, fps: getAnimationFps(anim) };
-        if (exportFormat !== 'matrix') {
-            entry.format = 'attributes';
-        }
-        results.push({ name: anim.name, json: stringifyEpicFightJson(entry) });
+    } finally {
+        Animation.selected = originalSelected;
     }
-
-    Animation.selected = originalSelected;
 
     if (!results.length) {
         Blockbench.showMessageBox({
@@ -2609,7 +2727,8 @@ function exportAnimationBatchJson(exportFormat, optimizeKeyframes) {
     return { results: results, skipped: skipped };
 }
 
-function exportEntityJson(armatureFormat, animationFormat, optimizeKeyframes) {
+// EpicFight's animation field is ONE clip (a flat list of joint tracks), not a clip library.
+function exportEntityJson(armatureFormat, animationFormat, optimizeKeyframes, clip = Animation.selected || Animation.all[0]) {
     const armature = getArmature();
     if (!armature) {
         Blockbench.showMessageBox({
@@ -2633,22 +2752,14 @@ function exportEntityJson(armatureFormat, animationFormat, optimizeKeyframes) {
         result.armature_format = armaturePayload.armature_format;
     }
 
-    const anims = Animation.all;
-    if (anims && anims.length) {
-        const animOutput = [];
-        const originalSelected = Animation.selected;
-        for (const anim of anims) {
-            Animation.selected = anim;
-            const data = buildAnimationData(anim, animationFormat, optimizeKeyframes, armature);
-            if (data) animOutput.push(data);
+    if (clip) {
+        const tracks = buildAnimationData(clip, animationFormat, optimizeKeyframes, armature);
+        if (!tracks || !tracks.length) {
+            throw new Error(tl('ef.err.entity_empty_clip') + ': ' + clip.name);
         }
-        Animation.selected = originalSelected;
-        if (animOutput.length) {
-            result.animation = animOutput;
-            if (animationFormat !== 'matrix') {
-                result.format = 'attributes';
-            }
-        }
+        result.animation = tracks;
+        result.fps = getAnimationFps(clip);
+        if (animationFormat !== 'matrix') result.format = 'attributes';
     }
 
     return stringifyEpicFightJson(result);
@@ -2706,9 +2817,9 @@ function exportAnimationWithFormatChoice() {
             const format = result && result.format === 'matrix' ? 'matrix' : 'attributes';
             const optimize = !!(result && result.optimize);
             const fileName = format === 'matrix' ? 'animation_matrix.json' : 'animation_attributes.json';
-            doExport(fileName, function() {
+            warnUnbakedAnimationDrivers(getArmature(), [Animation.selected || Animation.all[0]].filter(Boolean), () => doExport(fileName, function() {
                 return exportAnimationJson(format, optimize);
-            });
+            }));
         }
     }).show();
 }
@@ -2780,6 +2891,7 @@ function exportAnimationBatchWithChoice() {
         onConfirm(result) {
             const format = result && result.format === 'matrix' ? 'matrix' : 'attributes';
             const optimize = !!(result && result.optimize);
+            warnUnbakedAnimationDrivers(getArmature(), Animation.all, () => {
             try {
                 const batchResult = exportAnimationBatchJson(format, optimize);
                 if (!batchResult) return;
@@ -2829,15 +2941,24 @@ function exportAnimationBatchWithChoice() {
                     message: e.message || String(e)
                 });
             }
+            });
         }
     }).show();
 }
 
 function exportEntityWithChoice() {
+    const clips = Animation.all.slice();
+    const selected = clips.includes(Animation.selected) ? Animation.selected : clips[0];
+    const clipOptions = { none: tl('ef.opt.no_clip') };
+    for (const clip of clips) clipOptions[clip.uuid] = clip.name;
     new Dialog({
         id: 'ef_export_entity',
         title: tl('ef.dlg.export_entity'),
         form: {
+            clip: {
+                type: 'select', label: tl('ef.label.entity_clip'), description: tl('ef.note.entity_clip'),
+                value: selected ? selected.uuid : 'none', options: clipOptions
+            },
             armature_format: {
                 type: 'select',
                 label: tl('ef.label.armature_format'),
@@ -2866,9 +2987,10 @@ function exportEntityWithChoice() {
             const armFmt = result && result.armature_format === 'matrix' ? 'matrix' : 'attributes';
             const animFmt = result && result.animation_format === 'matrix' ? 'matrix' : 'attributes';
             const optimize = !!(result && result.optimize);
-            doExport('entity.json', function() {
-                return exportEntityJson(armFmt, animFmt, optimize);
-            });
+            const clip = clips.find(item => item.uuid === result.clip) || null;
+            warnUnbakedAnimationDrivers(getArmature(), clip ? [clip] : [], () => doExport('entity.json', function() {
+                return exportEntityJson(armFmt, animFmt, optimize, clip);
+            }));
         }
     }).show();
 }
@@ -2893,7 +3015,15 @@ const EF_I18N = {
         'ef.export_animation_batch': 'Batch Export EpicFight Animations',
         'ef.export_animation_batch.desc': 'Export all animations as separate EpicFight JSON files',
         'ef.export_entity': 'Export as EpicFight Entity JSON',
-        'ef.export_entity.desc': 'Export mesh, armature, and all animations into a single JSON file',
+        'ef.export_entity.desc': 'Export mesh, armature, and one optional animation clip into a single JSON file',
+        'ef.label.entity_clip': 'Animation clip',
+        'ef.opt.no_clip': 'None (model only)',
+        'ef.note.entity_clip': 'EpicFight reads one clip per resource. Use Batch Export for multiple animations.',
+        'ef.err.entity_empty_clip': 'The selected animation has no exportable tracks; choose another clip or None',
+        'ef.gen_bones': 'Generate Bones from Model Hierarchy',
+        'ef.gen_bones.desc': 'Create armature bones from the outliner group hierarchy, using each group pivot as the bone position',
+        'ef.gen_bones.empty': 'No groups found in the outliner',
+        'ef.gen_bones.done': 'Armature bones generated from the model hierarchy',
         // File dialog titles
         'ef.select_mesh': 'Select EpicFight mesh JSON',
         'ef.select_armature': 'Select EpicFight armature JSON',
@@ -2946,6 +3076,9 @@ const EF_I18N = {
         'ef.err.no_animations_project': 'No animations found in the project.',
         'ef.err.no_keyframe_data': 'No keyframe data found for any bone.',
         'ef.err.no_keyframe_data_batch': 'No keyframe data found for any animation.',
+        'ef.warn.unbaked_title': 'Active bone constraints',
+        'ef.warn.unbaked_message': 'This armature has active IK or bone constraints. EpicFight exports bone keyframes only; constraint-driven motion is not exported directly. If the animation has not been baked, bake it before exporting. Export current keyframes anyway?',
+        'ef.warn.export_anyway': 'Export Anyway',
         'ef.err.no_anim_files': 'No animation files were imported.',
         // Summary
         'ef.summary.anim_import': 'Animation Import Summary',
@@ -2962,7 +3095,11 @@ const EF_I18N = {
         'ef.ik.controller_created': 'IK controller created',
         'ef.ik.no_controller': 'No IK controller found',
         'ef.ik.no_bones': 'No ArmatureBone selected',
-        'ef.ik.toggle': 'Toggle IK Controller',
+        'ef.ik.toggle': 'Switch FK/IK on Selected Chain',
+        'ef.ik.switch_mode': 'Switch FK/IK on Selected Chain',
+        'ef.ik.switch_mode_desc': 'Match the current pose and switch the selected chain at the playhead of the current animation.',
+        'ef.ik.edit_created': 'Created FK/IK editing copy',
+        'ef.ik.mode_matched': 'Matched selected chain',
         'ef.ik.enabled': 'IK enabled',
         'ef.ik.disabled': 'IK disabled',
         'ef.ik.limits': 'IK Angle Limits',
@@ -3006,7 +3143,15 @@ const EF_I18N = {
         'ef.ik.break_undo': 'Break IK controller',
         'ef.ik.enable_undo': 'Enable IK controller',
         'ef.ik.disable_undo': 'Disable IK controller',
-        'ef.rig.rebuild': 'Rebuild Humanoid IK/FK Rig',
+        'ef.ik.generate_safe': 'Generate IK (keep animation)',
+        'ef.ik.generate_safe.desc': 'Add missing controls for the four EpicFight limbs, or select a tip bone on another rig. New chains start in FK; no keys or existing controls are changed.',
+        'ef.ik.generate_select_rig': 'Select one armature or one of its bones first.',
+        'ef.ik.generate_select_tip': 'No matching four-limb EpicFight hierarchy. Select an end bone and use Generate IK again.',
+        'ef.ik.generate_done': 'Added %0 IK chains, skipped %1. In Animate mode, drag a target box to pose the limb.',
+        'ef.ik.drag': 'Move IK controller',
+        'ef.ik.rotate_limb': 'Rotate IK limb',
+        'ef.rig.legacy_warning': 'This legacy tool removes and replaces this armature’s existing controllers. Controller animation can lose its targets. Use Generate IK to preserve them instead.',
+        'ef.rig.rebuild': 'Advanced: replace humanoid IK/FK controllers (destructive)',
         'ef.rig.bake': 'Bake Humanoid Rig',
         'ef.rig.validate': 'Validate Humanoid Rig',
         'ef.rig.rebuilt': 'Humanoid rig rebuilt',
@@ -3017,6 +3162,10 @@ const EF_I18N = {
         'ef.rig.bake_undo': 'Bake humanoid IK/FK rig',
         'ef.constraint.panel': 'Constraints',
         'ef.constraint.select_bone': 'Select an armature bone to edit constraints',
+        'ef.rig.panel_generate': 'Generate IK',
+        'ef.rig.panel_to_ik': 'FK → IK',
+        'ef.rig.panel_to_fk': 'IK → FK',
+        'ef.rig.panel_choose_chain': 'Select a generated chain, target or pole to switch modes.',
         'ef.constraint.copy_transform': 'Copy Transform',
         'ef.constraint.copy_position': 'Copy Position',
         'ef.constraint.position_blend': 'Position Blend',
@@ -3446,7 +3595,15 @@ const EF_I18N = {
         'ef.export_animation_batch': '批量导出 EpicFight 动画',
         'ef.export_animation_batch.desc': '将所有动画分别导出为独立 EpicFight JSON 文件',
         'ef.export_entity': '导出 EpicFight 实体 JSON',
-        'ef.export_entity.desc': '将模型、骨架和所有动画打包导出为单个 JSON 文件',
+        'ef.export_entity.desc': '将模型、骨架和一段可选动画导出为单个 JSON 文件',
+        'ef.label.entity_clip': '要包含的动画',
+        'ef.opt.no_clip': '无（仅模型和骨架）',
+        'ef.note.entity_clip': 'EpicFight 每个资源只读取一段动画。需要整套动作请使用批量导出。',
+        'ef.err.entity_empty_clip': '所选动画没有可导出的轨道；请选择其他动画，或选「无」',
+        'ef.gen_bones': '根据模型层级生成骨骼',
+        'ef.gen_bones.desc': '按 Outliner 的分组层级生成骨骼，骨骼位置取各分组的枢轴点',
+        'ef.gen_bones.empty': '未在 Outliner 中找到可用的分组',
+        'ef.gen_bones.done': '已根据模型层级生成骨骼',
         // File dialog titles
         'ef.select_mesh': '选择 EpicFight 模型 JSON',
         'ef.select_armature': '选择 EpicFight 骨架 JSON',
@@ -3499,6 +3656,9 @@ const EF_I18N = {
         'ef.err.no_animations_project': '项目中未找到动画。',
         'ef.err.no_keyframe_data': '未找到任何骨骼的关键帧数据。',
         'ef.err.no_keyframe_data_batch': '未找到任何动画的关键帧数据。',
+        'ef.warn.unbaked_title': '存在启用的骨骼约束',
+        'ef.warn.unbaked_message': '当前骨架含启用的 IK 或骨骼约束。EpicFight 仅导出骨骼关键帧，不会直接导出约束驱动的运动。如果相关动画尚未烘焙，请先烘焙。仍按现有关键帧导出吗？',
+        'ef.warn.export_anyway': '仍然导出',
         'ef.err.no_anim_files': '未导入任何动画文件。',
         // Summary
         'ef.summary.anim_import': '动画导入摘要',
@@ -3515,7 +3675,11 @@ const EF_I18N = {
         'ef.ik.controller_created': 'IK 控制器已创建',
         'ef.ik.no_controller': '未找到 IK 控制器',
         'ef.ik.no_bones': '未选中 ArmatureBone',
-        'ef.ik.toggle': '切换 IK 控制器',
+        'ef.ik.toggle': '切换选中链的 FK / IK',
+        'ef.ik.switch_mode': '切换选中链的 FK / IK',
+        'ef.ik.switch_mode_desc': '匹配当前姿态，并在当前动画的播放头位置切换选中的骨链。',
+        'ef.ik.edit_created': '已创建 FK/IK 动画编辑副本',
+        'ef.ik.mode_matched': '选中链的姿态已匹配',
         'ef.ik.enabled': 'IK 已启用',
         'ef.ik.disabled': 'IK 已禁用',
         'ef.ik.limits': 'IK 角度限制',
@@ -3559,7 +3723,15 @@ const EF_I18N = {
         'ef.ik.break_undo': '断开 IK 控制器',
         'ef.ik.enable_undo': '启用 IK 控制器',
         'ef.ik.disable_undo': '禁用 IK 控制器',
-        'ef.rig.rebuild': '一键重建人形 IK/FK',
+        'ef.ik.generate_safe': '一键生成 IK（保留动画）',
+        'ef.ik.generate_safe.desc': '为 EpicFight 人形四肢补齐控制器；其他骨架请选末端骨。新链默认 FK，不改关键帧和已有控制器。',
+        'ef.ik.generate_select_rig': '请先选择一个骨架或该骨架上的骨骼。',
+        'ef.ik.generate_select_tip': '未识别到完整的 EpicFight 四肢层级。请选择末端骨，再点「一键生成 IK」。',
+        'ef.ik.generate_done': '新增 %0 条 IK 链，跳过 %1 条。在动画模式拖动末端方框即可带动手脚。',
+        'ef.ik.drag': '移动 IK 控制器',
+        'ef.ik.rotate_limb': '旋转 IK 肢体',
+        'ef.rig.legacy_warning': '旧版重建会删除并替换当前骨架已有的控制器，控制器动画可能失去目标。要保留已有工作，请改用「一键生成 IK」。',
+        'ef.rig.rebuild': '高级：替换人形 IK/FK 控制器（破坏性）',
         'ef.rig.bake': '烘焙人形控制器',
         'ef.rig.validate': '验证人形控制器',
         'ef.rig.rebuilt': '人形 IK/FK 已重建',
@@ -3570,6 +3742,10 @@ const EF_I18N = {
         'ef.rig.bake_undo': '烘焙人形 IK/FK',
         'ef.constraint.panel': '约束',
         'ef.constraint.select_bone': '选择一个骨架骨骼以编辑约束',
+        'ef.rig.panel_generate': '一键生成 IK',
+        'ef.rig.panel_to_ik': 'FK → IK',
+        'ef.rig.panel_to_fk': 'IK → FK',
+        'ef.rig.panel_choose_chain': '选中已生成的骨链、目标或极向控制器，再切换模式。',
         'ef.constraint.copy_transform': '复制变换',
         'ef.constraint.copy_position': '复制位置',
         'ef.constraint.position_blend': '位置混合',
@@ -4013,6 +4189,8 @@ function efSetupIKSupportInner() {
     const ikProperties = [];
     if (typeof Property !== 'undefined') {
         ikProperties.push(new Property(NullObject, 'object', 'ef_ik'));
+        if (!Animation.properties.ef_fk_ik_edit) ikProperties.push(new Property(Animation, 'object', 'ef_fk_ik_edit', {exposed: false}));
+        if (!Keyframe.properties.ef_visual_rotation) ikProperties.push(new Property(Keyframe, 'boolean', 'ef_visual_rotation', {exposed: false}));
         if (!NullObject.properties.rotation) {
             ikProperties.push(new Property(NullObject, 'vector', 'rotation'));
         }
@@ -4257,7 +4435,7 @@ function efSetupIKSupportInner() {
         return group;
     }
 
-    function efUpdateControllerVisual(element) {
+    function efUpdateControllerVisual(element, selectionOnly = false) {
         if (!element || !element.mesh) return;
         const role = element.ef_ik && element.ef_ik.role;
         let visual = controllerVisuals.get(element.uuid);
@@ -4272,13 +4450,21 @@ function efSetupIKSupportInner() {
         }
         if (!visual) {
             visual = efCreateControllerVisual(element, style);
-            if (scene) scene.add(visual);
             controllerVisuals.set(element.uuid, visual);
+            selectionOnly = false;
         }
-        element.mesh.updateMatrixWorld(true);
-        element.mesh.getWorldPosition(visual.position);
-        element.mesh.getWorldQuaternion(visual.quaternion);
-        visual.updateMatrixWorld(true);
+        // Share the null's parent space. Its native sprite has a camera-dependent
+        // scale, so the visible handle must be its sibling rather than its child.
+        const parent = element.mesh.parent;
+        if (parent && parent !== visual.parent) {
+            parent.add(visual);
+            selectionOnly = false;
+        }
+        if (!selectionOnly) {
+            visual.position.copy(element.mesh.position);
+            visual.quaternion.copy(element.mesh.quaternion);
+            visual.updateWorldMatrix(true, true);
+        }
         const color = element.selected && typeof gizmo_colors !== 'undefined' ? gizmo_colors.outline : style.color;
         visual.traverse(object => {
             if (object.material && object.material.color) object.material.color.set(color);
@@ -4327,34 +4513,28 @@ function efSetupIKSupportInner() {
             const color = element.selected && typeof gizmo_colors !== 'undefined' ? gizmo_colors.outline : style.color;
             element.mesh.material.color.set(color);
         }
-        efUpdateControllerVisual(element);
+        efUpdateControllerVisual(element, true);
     };
     if (originalPreviewRaycast) {
         Preview.prototype.raycast = function(event, options) {
             const nativeHit = originalPreviewRaycast.call(this, event, options);
             if (typeof Modes === 'undefined' || !Modes.animate || typeof Animation === 'undefined' || !Animation.selected) return nativeHit;
             const pickMeshes = [];
-            let hasHumanoidController = false;
             controllerVisuals.forEach((visual, uuid) => {
-                const element = efFindNodeByUuid(uuid);
-                if (!element || !visual || !visual.visible || element.visibility === false || element.locked === true) return;
-                if (element.ef_ik && element.ef_ik.rig === 'epicfight_humanoid') hasHumanoidController = true;
+                const element = OutlinerNode.uuids[uuid];
+                if (!element || !visual.visible || element.visibility === false || element.locked) return;
                 visual.traverse(object => {
                     if (object.isMesh && object.visible !== false) pickMeshes.push(object);
                 });
             });
-            if (!hasHumanoidController) return nativeHit;
+            if (!pickMeshes.length) return nativeHit;
             const controllerIntersects = this.raycaster.intersectObjects(pickMeshes, false);
             const controllerHit = controllerIntersects[0];
             if (controllerHit) {
                 const element = controllerHit.object.userData.element || efFindNodeByUuid(controllerHit.object.userData.efControllerUuid);
                 if (element) return {type: 'element', event, intersects: controllerIntersects, element};
             }
-            const nativeElement = nativeHit && nativeHit.element;
-            const isCube = typeof Cube !== 'undefined' && nativeElement instanceof Cube;
-            const isMesh = typeof Blockbench !== 'undefined' && Blockbench.Mesh && nativeElement instanceof Blockbench.Mesh;
-            const isTextureMesh = typeof TextureMesh !== 'undefined' && nativeElement instanceof TextureMesh;
-            return isCube || isMesh || isTextureMesh ? null : nativeHit;
+            return nativeHit;
         };
     }
     NullObjectAnimator.prototype.displayFrame = function(multiplier = 1) {
@@ -4363,6 +4543,7 @@ function efSetupIKSupportInner() {
         if (!element || !efResolveController(element)) {
             return originalNullDisplayFrame.call(this, multiplier);
         }
+        limbRotationSpace.delete(element);
         if (!this.rotation) this.rotation = [];
         if (element.mesh.fix_rotation) element.mesh.rotation.copy(element.mesh.fix_rotation);
         if (!this.muted.position) this.displayPosition(this.interpolate('position'), multiplier);
@@ -4379,7 +4560,9 @@ function efSetupIKSupportInner() {
         efUpdateControllerVisual(element);
         const config = efGetFKConfig(element) || efGetMasterConfig(element);
         if (config) efDisplayFK(element);
-        else this.displayIK();
+        // Safe IK runs in Blockbench's post-stack displayIK pass, once all bones,
+        // controls and poles have been sampled. Running it here doubles the solve.
+        else if (!efManagedChain(this.animation, efResolveController(element))) this.displayIK();
         efUpdateIKLineHelper();
     };
 
@@ -4678,29 +4861,20 @@ function efSetupIKSupportInner() {
         return continuous;
     }
 
-    // 估算骨骼尾端（ankle/wrist）的世界位置
-    // 先求 mesh 的本地包围盒，再取本地 Y 方向绝对值最大的端点，避免 world box 对角点不准
     function efGetBoneTailWorldPosition(bone) {
-        if (!bone || !bone.mesh) {
-            return bone.getWorldCenter ? bone.getWorldCenter() : new THREE.Vector3();
+        if (!bone?.mesh) return new THREE.Vector3();
+        // Match ArmatureBone's own local tail, not the world-aligned bounding box
+        // of the bone plus all its descendants (which changes as the rig rotates).
+        const connected = (bone.children || []).filter(child => child instanceof ArmatureBone && child.connected);
+        const tip = new THREE.Vector3(0, Number(bone.length) || 0, 0);
+        if (connected.length === 1) tip.fromArray(connected[0].origin);
+        else if (connected.length > 1) {
+            const box = new THREE.Box3();
+            connected.forEach(child => box.expandByPoint(new THREE.Vector3().fromArray(child.origin)));
+            box.getCenter(tip);
+            if (tip.lengthSq() > 0) tip.setLength(Math.max(2, tip.length()));
         }
-        const worldBox = new THREE.Box3().setFromObject(bone.mesh);
-        const size = worldBox.getSize(new THREE.Vector3());
-        if (size.lengthSq() < 1e-6) {
-            return bone.getWorldCenter ? bone.getWorldCenter() : new THREE.Vector3();
-        }
-        const invMatrix = bone.mesh.matrixWorld.clone().invert();
-        const localBox = new THREE.Box3();
-        for (const x of [worldBox.min.x, worldBox.max.x]) {
-            for (const y of [worldBox.min.y, worldBox.max.y]) {
-                for (const z of [worldBox.min.z, worldBox.max.z]) {
-                    localBox.expandByPoint(new THREE.Vector3(x, y, z).applyMatrix4(invMatrix));
-                }
-            }
-        }
-        const tipY = Math.abs(localBox.max.y) > Math.abs(localBox.min.y) ? localBox.max.y : localBox.min.y;
-        const tailLocal = new THREE.Vector3(0, tipY, 0);
-        return tailLocal.applyMatrix4(bone.mesh.matrixWorld);
+        return bone.mesh.localToWorld(tip);
     }
 
     function efComputePoleWorldPosition(chainBones, targetBone, helperBone) {
@@ -4739,6 +4913,35 @@ function efSetupIKSupportInner() {
         const clearance = THREE.MathUtils.clamp(limbScale * 0.15, 0.25, limbScale * 0.35);
         const offsetDistance = Math.max(helperReach + clearance, limbScale * 0.75);
         return jointWorld.clone().add(poleDir.multiplyScalar(offsetDistance));
+    }
+
+    // Generation, FK preview and the FK → IK match must agree on the pole for
+    // the same animated pose, including a user-configured pole angle.
+    function efMatchedPolePosition(bones, target, config) {
+        const root = efGetNodeWorldPosition(bones[0]);
+        const axis = efGetIKEffectorWorldPosition(target).sub(root);
+        const helper = efFindPoleHelperBone(bones[0], target);
+        let pole;
+        if (helper && axis.lengthSq() > 1e-12) {
+            axis.normalize();
+            const helperOffset = efGetBoneTailWorldPosition(helper).sub(root);
+            const helperAlong = helperOffset.dot(axis);
+            const helperSide = helperOffset.clone().projectOnPlane(axis);
+            const jointSide = efGetNodeWorldPosition(bones[bones.length - 1]).sub(root).projectOnPlane(axis);
+            // Use the anatomical helper as the placement reference. Project it
+            // into the current bend plane so enabling IK keeps the FK pose.
+            if (jointSide.lengthSq() <= 1e-12) jointSide.copy(helperSide);
+            if (jointSide.lengthSq() > 1e-12) {
+                jointSide.normalize();
+                const sideways = Math.max(0.25, helperSide.dot(jointSide));
+                pole = root.clone().addScaledVector(axis, helperAlong).addScaledVector(jointSide, sideways);
+            }
+        }
+        pole ||= efComputePoleWorldPosition(bones, target, null);
+        if (config.pole_angle && axis.lengthSq() > 1e-12) {
+            pole.sub(root).applyAxisAngle(axis.normalize(), -THREE.MathUtils.degToRad(config.pole_angle)).add(root);
+        }
+        return pole;
     }
 
     function efFindController(targetBone) {
@@ -4837,8 +5040,11 @@ function efSetupIKSupportInner() {
         if (!settings.created) Undo.initEdit({elements: created, outliner: true});
 
         const parent = settings.parent || efGetControllerParent(chainBones[0]);
-        const controller = new NullObject().addTo(parent).init();
+        const controller = new NullObject();
+        created.push(controller); // track immediately so a failed init is also undoable
+        controller.addTo(parent).init();
         controller.name = targetBone.name + '_ik';
+        controller.createUniqueName();
         controller.ik_target = targetBone.uuid;
         controller.ik_source = chainBones[0].uuid;
         controller.ef_ik = {
@@ -4846,7 +5052,7 @@ function efSetupIKSupportInner() {
             role: 'target',
             target: targetBone.uuid,
             chain_length: Math.max(0, Math.floor(Number(chainLength) || 0)),
-            enabled: true,
+            enabled: settings.enabled !== false,
             influence: 1,
             pole: '',
             pole_angle: 0,
@@ -4866,18 +5072,18 @@ function efSetupIKSupportInner() {
 
         // 控制器放在目标骨骼尾端（ankle/wrist），而不是骨骼中心
         const targetWorld = efGetIKEffectorWorldPosition(targetBone);
-        let localPos = targetWorld.clone();
-        if (parent !== 'root' && parent.mesh) {
-            if (typeof parent.mesh.updateWorldMatrix === 'function') parent.mesh.updateWorldMatrix(true, false);
-            else if (scene) scene.updateMatrixWorld(true);
-            parent.mesh.worldToLocal(localPos);
+        function setControlPosition(node, world) {
+            const local = node.mesh.parent ? node.mesh.parent.worldToLocal(world.clone()) : world.clone();
+            // NodePreviewController subtracts absolute group pivots when applying element.position.
+            if (Format.bone_rig && parent !== 'root' && parent.getTypeBehavior?.('use_absolute_position')) {
+                local.add(new THREE.Vector3().fromArray(parent.origin));
+            }
+            local.toArray(node.position);
         }
-        controller.position[0] = localPos.x;
-        controller.position[1] = localPos.y;
-        controller.position[2] = localPos.z;
+        setControlPosition(controller, targetWorld);
         const targetQuaternion = targetBone.mesh.getWorldQuaternion(new THREE.Quaternion());
-        if (parent !== 'root' && parent.mesh) {
-            targetQuaternion.premultiply(parent.mesh.getWorldQuaternion(new THREE.Quaternion()).invert());
+        if (controller.mesh.parent) {
+            targetQuaternion.premultiply(controller.mesh.parent.getWorldQuaternion(new THREE.Quaternion()).invert());
         }
         const targetEuler = new THREE.Euler().setFromQuaternion(targetQuaternion, Format.euler_order || 'ZYX');
         controller.rotation = [
@@ -4888,8 +5094,11 @@ function efSetupIKSupportInner() {
         controller.preview_controller.updateTransform(controller);
 
         if (settings.create_pole !== false) {
-            const pole = new NullObject().addTo(parent).init();
+            const pole = new NullObject();
+            created.push(pole);
+            pole.addTo(parent).init();
             pole.name = targetBone.name + '_ik_pole';
+            pole.createUniqueName();
             controller.ef_ik.pole = pole.uuid;
             pole.ef_ik = {
                 version: 2,
@@ -4899,22 +5108,12 @@ function efSetupIKSupportInner() {
                 limb: settings.limb || ''
             };
 
-            const helperBone = efFindPoleHelperBone(chainBones[0], targetBone);
-            const poleWorld = efComputePoleWorldPosition(chainBones, targetBone, helperBone);
-            let poleLocal = poleWorld.clone();
-            if (parent !== 'root' && parent.mesh) {
-                if (typeof parent.mesh.updateWorldMatrix === 'function') parent.mesh.updateWorldMatrix(true, false);
-                else if (scene) scene.updateMatrixWorld(true);
-                parent.mesh.worldToLocal(poleLocal);
-            }
-            pole.position[0] = poleLocal.x;
-            pole.position[1] = poleLocal.y;
-            pole.position[2] = poleLocal.z;
+            const poleWorld = settings.rig === 'epicfight_safe'
+                ? efMatchedPolePosition(chainBones, targetBone, controller.ef_ik)
+                : efComputePoleWorldPosition(chainBones, targetBone, efFindPoleHelperBone(chainBones[0], targetBone));
+            setControlPosition(pole, poleWorld);
             pole.preview_controller.updateTransform(pole);
             pole.preview_controller.updateSelection(pole);
-            created.push(controller, pole);
-        } else {
-            created.push(controller);
         }
         controller.preview_controller.updateSelection(controller);
         if (!settings.created) {
@@ -5042,6 +5241,82 @@ function efSetupIKSupportInner() {
         controller.preview_controller.updateTransform(controller);
         created.push(controller);
         return controller;
+    }
+
+    // A generation plan is read-only. Repeated clicks must not open an Undo edit,
+    // replace controls, create animation tracks, move the playhead, or run the solver.
+    function efPlanSafeIKGeneration() {
+        const selected = [...new Set(ArmatureBone.selected || [])];
+        const owners = new Set([...(Armature.selected || []), ...selected.map(efGetOwningArmature)]);
+        if (!owners.size) {
+            const anchor = efGetSelectedArmatureBone();
+            if (anchor) owners.add(efGetOwningArmature(anchor));
+            else if (Armature.all.length === 1) owners.add(Armature.all[0]);
+        }
+        const armature = owners.size === 1 && [...owners][0];
+        if (!armature) return {error: 'ef.ik.generate_select_rig'};
+        const bones = efGetArmatureBones(armature);
+        const named = new Map();
+        for (const bone of bones) {
+            const key = bone.name.toLowerCase();
+            named.set(key, named.has(key) ? null : bone); // ambiguous names never identify a limb
+        }
+        const limbs = [];
+        for (const side of ['r', 'l']) {
+            const leg = named.get('leg_' + side), thigh = named.get('thigh_' + side);
+            const hand = named.get('hand_' + side), arm = named.get('arm_' + side), tool = named.get('tool_' + side);
+            if (leg && thigh && leg.parent === thigh) limbs.push({target: leg, limb: 'leg_' + side, length: 2});
+            if (tool && hand && arm && tool.parent === hand && hand.parent === arm) limbs.push({target: tool, limb: 'arm_' + side, length: 2});
+        }
+        // Do not guess missing limbs. A non-EpicFight rig requires an explicit terminal bone.
+        const requested = limbs.length === 4 ? limbs : selected
+            .filter(b => !b.children.some(child => child instanceof ArmatureBone))
+            .map(target => ({target, limb: '', length: Math.min(2, efGetMaximumChainLength(target))}))
+            .filter(item => item.length > 0);
+        if (!requested.length) return {error: 'ef.ik.generate_select_tip'};
+        const occupied = new Set();
+        for (const node of NullObject.all) {
+            const config = efGetIKConfig(node);
+            const target = bones.find(b => b.uuid === (config ? config.target : node.ik_target));
+            if (!target) continue;
+            occupied.add(target);
+            if (config) efCollectIKChain(target, config.chain_length).forEach(b => occupied.add(b));
+            else { // Native NullObject IK: conservatively reserve the source-to-target chain.
+                for (let b = target; b instanceof ArmatureBone; b = b.parent) {
+                    occupied.add(b);
+                    if (b.uuid === node.ik_source) break;
+                }
+            }
+        }
+        const pending = [];
+        for (const item of requested) {
+            const chain = efCollectIKChain(item.target, item.length);
+            if (occupied.has(item.target) || chain.some(b => occupied.has(b))) continue;
+            pending.push(item);
+            occupied.add(item.target);
+            chain.forEach(b => occupied.add(b));
+        }
+        return {pending, skipped: requested.length - pending.length};
+    }
+
+    function efGenerateSafeIK() {
+        const plan = efPlanSafeIKGeneration();
+        if (plan.error) { Blockbench.showQuickMessage(tl(plan.error), 4000); return; }
+        if (plan.pending.length) {
+            const created = [];
+            Undo.initEdit({elements: created, outliner: true});
+            try {
+                for (const {target, length, limb} of plan.pending) {
+                    efCreateController(target, length, {created, enabled: false, rig: 'epicfight_safe', limb, create_pole: length === 2});
+                }
+                Undo.finishEdit(tl('ef.ik.generate_safe'));
+            } catch (error) {
+                Undo.cancelEdit(true);
+                Blockbench.showMessageBox({title: tl('ef.ik.generate_safe'), message: String(error.message || error), icon: 'error'});
+                return;
+            }
+        }
+        Blockbench.showQuickMessage(tl('ef.ik.generate_done', [plan.pending.length, plan.skipped]), 3500);
     }
 
     function efRebuildHumanoidRig() {
@@ -5286,7 +5561,96 @@ function efSetupIKSupportInner() {
         return get_samples ? results : undefined;
     }
 
-    // 自定义 IK 求解，修复 Blockbench 原生 displayIK 对旋转骨骼 rest direction 的计算错误
+    function efManagedChain(clip, controller) {
+        return !!efGetIKConfig(controller) && (controller.ef_ik.rig === 'epicfight_safe' || !!efClipChainModeKeys(clip, controller));
+    }
+    const limbRotationSpace = new WeakMap();
+    function efChainModeEvent(clip, controller) {
+        const keys = efClipChainModeKeys(clip, controller);
+        const time = Number(clip?.time ?? Timeline.time);
+        if (keys) for (let i = keys.length - 1; i >= 0; --i) {
+            if (keys[i].time <= time + 1e-7) return keys[i];
+        }
+        return null;
+    }
+    function efChainMode(clip, controller) {
+        return efChainModeEvent(clip, controller)?.mode ?? (controller.ef_ik.enabled === false ? 'fk' : 'ik');
+    }
+    function efRotateSolvedLimb(bones, controller, pole, strength) {
+        if (!pole?.mesh?.fix_rotation || strength <= 0) return;
+        const poleParent = pole.mesh.parent.getWorldQuaternion(new THREE.Quaternion());
+        const rest = new THREE.Quaternion().setFromEuler(pole.mesh.fix_rotation);
+        const delta = poleParent.clone().multiply(pole.mesh.quaternion).multiply(rest.invert()).multiply(poleParent.invert()).normalize();
+        const rotation = new THREE.Quaternion().slerp(delta, strength);
+        if (Math.abs(rotation.w) > 1 - 1e-15) return;
+
+        const root = bones[0].mesh;
+        const pivot = root.getWorldPosition(new THREE.Vector3());
+        const parentRotation = root.parent.getWorldQuaternion(new THREE.Quaternion());
+        root.quaternion.premultiply(parentRotation.clone().invert().multiply(rotation).multiply(parentRotation)).normalize();
+        root.updateWorldMatrix(true, true);
+        for (const handle of [controller, pole]) {
+            const mesh = handle.mesh;
+            const position = mesh.getWorldPosition(new THREE.Vector3()).sub(pivot).applyQuaternion(rotation).add(pivot);
+            mesh.position.copy(mesh.parent.worldToLocal(position));
+            limbRotationSpace.set(handle, {pivot, inverse: rotation.clone().invert()});
+            efUpdateControllerVisual(handle);
+        }
+        efUpdateIKLineHelper();
+    }
+    // Rotate the already evaluated FK pose. A matched goal therefore needs zero
+    // rotation, including axial twist. Never reset to bind pose or re-add FK keys.
+    function efSolveMatchedChain(controller, target, getSamples, wholeLimb) {
+        const cfg = controller.ef_ik;
+        const bones = efCollectIKChain(target, cfg.chain_length);
+        if (!bones.length) return;
+        const tip = () => efGetIKEffectorWorldPosition(target);
+        const position = node => efGetNodeWorldPosition(node);
+        const goal = position(controller);
+        const pole = efFindPole(controller);
+        const strength = THREE.MathUtils.clamp(Number(cfg.influence ?? 1), 0, 1);
+        const aim = (bone, from, to) => {
+            if (from.lengthSq() < 1e-18 || to.lengthSq() < 1e-18) return;
+            const swing = new THREE.Quaternion().setFromUnitVectors(from.normalize(), to.normalize());
+            if (Math.abs(swing.w) > 1 - 1e-15) return;
+            const world = swing.multiply(bone.mesh.getWorldQuaternion(new THREE.Quaternion()));
+            let local = bone.mesh.parent.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(world).normalize();
+            if (cfg.limits?.[bone.uuid]?.enabled) local = efApplyIKLimit(local, new THREE.Quaternion().setFromEuler(bone.mesh.fix_rotation), cfg.limits[bone.uuid]);
+            bone.mesh.quaternion.slerp(local, strength); bone.mesh.updateMatrixWorld(true);
+        };
+        if (bones.length === 2) {
+            const [a,b] = bones, hip = position(a), knee = position(b), foot = tip();
+            const l1 = knee.distanceTo(hip), l2 = foot.distanceTo(knee);
+            let axis = goal.clone().sub(hip); const distance = axis.length();
+            if (distance < 1e-10) axis.copy(foot).sub(hip);
+            if (axis.lengthSq() < 1e-18) axis.set(0,1,0);
+            axis.normalize();
+            const reach = THREE.MathUtils.clamp(distance, Math.abs(l1-l2), l1+l2);
+            let bend = (pole ? position(pole) : knee.clone()).sub(hip).projectOnPlane(axis);
+            if (bend.lengthSq() < 1e-12) bend = knee.clone().sub(hip).projectOnPlane(axis);
+            if (bend.lengthSq() < 1e-12) bend = (Math.abs(axis.y) < .9 ? new THREE.Vector3(0,1,0) : new THREE.Vector3(1,0,0)).projectOnPlane(axis);
+            bend.normalize();
+            if (pole && cfg.pole_angle) bend.applyAxisAngle(axis, THREE.MathUtils.degToRad(cfg.pole_angle));
+            const along = reach > 1e-10 ? (l1*l1-l2*l2+reach*reach)/(2*reach) : 0;
+            const wanted = hip.clone().addScaledVector(axis, along).addScaledVector(bend, Math.sqrt(Math.max(0,l1*l1-along*along)));
+            aim(a, knee.clone().sub(hip), wanted.sub(hip));
+            const currentKnee = position(b);
+            aim(b, tip().sub(currentKnee), goal.clone().sub(currentKnee));
+        } else {
+            // Single link or arbitrary custom chain: CCD from the sampled pose.
+            const iterations = THREE.MathUtils.clamp(cfg.iterations || 16, 1, 100);
+            for (let n=0; n<iterations && tip().distanceToSquared(goal)>1e-12; ++n) {
+                for (let i=bones.length-1;i>=0;--i) {
+                    const joint=position(bones[i]); aim(bones[i], tip().sub(joint), goal.clone().sub(joint));
+                }
+            }
+        }
+        if (!bones.includes(target)) efApplyTargetOrientation(controller, target, false);
+        if (wholeLimb) efRotateSolvedLimb(bones, controller, pole, strength);
+        return getSamples ? efCollectIKSamples([...new Set([...bones, target])], controller) : undefined;
+    }
+
+    // Legacy rigs retain their previous solver until switched on an editing copy.
     function efDisplayIK(animator, get_samples) {
         const null_object = animator.getElement();
         const config = efGetIKConfig(null_object);
@@ -5295,6 +5659,27 @@ function efSetupIKSupportInner() {
         const target = efFindNodeByUuid(config.target);
         if (!(target instanceof ArmatureBone)) return;
 
+        if (efManagedChain(animator.animation, null_object)) {
+            if (efChainMode(animator.animation, null_object) === 'ik') {
+                if (!get_samples && limbRotationSpace.has(null_object)) return;
+                return efSolveMatchedChain(null_object, target, get_samples, efChainModeEvent(animator.animation, null_object)?.whole_limb);
+            }
+            // Keep the visible handle on the animated limb while scrubbing in FK.
+            // Only move the preview meshes. Bind positions and animation tracks are shared.
+            if (!get_samples && animator.animation === Animation.selected && config.rig === 'epicfight_safe') {
+                const follow = (node, world) => {
+                    node.mesh.position.copy(node.mesh.parent.worldToLocal(world));
+                    efUpdateControllerVisual(node);
+                };
+                follow(null_object, efGetIKEffectorWorldPosition(target));
+                const pole = efFindPole(null_object);
+                if (pole) {
+                    const chain = efCollectIKChain(target, config.chain_length);
+                    if (chain.length > 1) follow(pole, efMatchedPolePosition(chain, target, config));
+                }
+            }
+            return;
+        }
         if (config.enabled === false) {
             const ankleWorld = efGetIKEffectorWorldPosition(target);
             const parent = null_object.parent;
@@ -5514,7 +5899,7 @@ function efSetupIKSupportInner() {
     function efIsBoneInActiveIKChain(bone) {
         for (const controller of NullObject.all) {
             const config = efGetIKConfig(controller);
-            if (!config || config.enabled === false) continue;
+            if (!config || config.enabled === false || efManagedChain(Animation.selected, controller)) continue;
             const target = efFindNodeByUuid(config.target);
             if (!target) continue;
             if (efCollectIKChain(target, config.chain_length).includes(bone)) return true;
@@ -5541,6 +5926,7 @@ function efSetupIKSupportInner() {
         const poleConfig = efGetPoleConfig(null_object);
         if (poleConfig) {
             const controller = efFindNodeByUuid(poleConfig.controller);
+            if (efManagedChain(this.animation, controller)) return;
             if (efGetIKConfig(controller)) {
                 const anim = Animation.selected;
                 const controllerAnimator = anim ? anim.getBoneAnimator(controller) : null;
@@ -5693,7 +6079,7 @@ function efSetupIKSupportInner() {
     function efGetBakeControllers() {
         return NullObject.all.filter(controller => {
             const config = efGetIKConfig(controller);
-            return config && config.enabled !== false && efFindNodeByUuid(config.target) instanceof ArmatureBone;
+            return config && efClipHasIK(Animation.selected, controller) && efFindNodeByUuid(config.target) instanceof ArmatureBone;
         });
     }
 
@@ -5776,6 +6162,7 @@ function efSetupIKSupportInner() {
 
     function efBakeIKAction(options) {
         const sourceAnimation = Animation.selected;
+        const externalUndo = options.external_undo === true;
         const controllers = efGetBakeControllers();
         const externalNodes = Array.isArray(options.nodes) ? [...new Set(options.nodes)].filter(node => node && node.mesh) : null;
         const bakeObjects = options.bake_data === 'object';
@@ -5864,13 +6251,8 @@ function efSetupIKSupportInner() {
                         samples[node.uuid].push(sample);
                         return;
                     }
-                    const restRotation = node.mesh.fix_rotation || new THREE.Euler(0, 0, 0, Format.euler_order || 'ZYX');
-                    const currentRotation = node.mesh.rotation || new THREE.Euler(0, 0, 0, Format.euler_order || 'ZYX');
-                    const rotation = [
-                        Math.radToDeg(currentRotation.x - restRotation.x),
-                        Math.radToDeg(currentRotation.y - restRotation.y),
-                        Math.radToDeg(currentRotation.z - restRotation.z)
-                    ];
+                    // ArmatureBoneAnimator applies its three channels on top of the rest Euler angles.
+                    const rotation = efLocalRotationKey(node, node.mesh.quaternion);
                     const prior = priorRotations[node.uuid] && priorRotations[node.uuid].rotation;
                     if (prior) for (let axis = 0; axis < 3; axis++) {
                         while (rotation[axis] - prior[axis] > 180) rotation[axis] -= 360;
@@ -5902,16 +6284,26 @@ function efSetupIKSupportInner() {
             const affectedKeyframes = Array.isArray(options.affected_keyframes) ? options.affected_keyframes : [];
             const affectedAnimations = Array.isArray(options.affected_animations) ? options.affected_animations : [];
             if (!options.overwrite) {
-                Undo.initEdit({animations: affectedAnimations, elements: affectedElements, keyframes: affectedKeyframes, outliner: affectedElements.length > 0});
-                editing = true;
+                if (!externalUndo) {
+                    Undo.initEdit({animations: affectedAnimations, elements: affectedElements, keyframes: affectedKeyframes, outliner: affectedElements.length > 0});
+                    editing = true;
+                }
                 targetAnimation = new Animation({
+                    _ef_coord_data: sourceAnimation._ef_coord_data,
                     name: sourceAnimation.name + '_baked',
                     loop: sourceAnimation.loop,
                     override: sourceAnimation.override,
                     length: sourceAnimation.length,
                     snapping: sourceAnimation.snapping
-                }).add(false).select();
+                }).add(false);
+                targetAnimation.select();
                 createdAnimation = true;
+                if (efHasChainModeData(sourceAnimation) && options.visual_keying && !bakeObjects) {
+                    // The baked copy plays bone keys. Keep shared controls for the editable clips.
+                    const chains = {};
+                    for (const controller of controllers) chains[controller.uuid] = [{time: 0, mode: 'fk'}];
+                    targetAnimation.ef_fk_ik_edit = {source: sourceAnimation.ef_fk_ik_edit.source, chains};
+                }
             } else {
                 const removed = [];
                 nodes.forEach(node => {
@@ -5923,8 +6315,10 @@ function efSetupIKSupportInner() {
                         });
                     });
                 });
-                Undo.initEdit({animations: [...new Set([targetAnimation, ...affectedAnimations])], elements: affectedElements, keyframes: [...removed, ...affectedKeyframes], outliner: affectedElements.length > 0});
-                editing = true;
+                if (!externalUndo) {
+                    Undo.initEdit({animations: [...new Set([targetAnimation, ...affectedAnimations])], elements: affectedElements, keyframes: [...removed, ...affectedKeyframes], outliner: affectedElements.length > 0});
+                    editing = true;
+                }
                 removed.forEach(keyframe => keyframe.remove());
             }
             reparented.forEach(node => {
@@ -5938,15 +6332,18 @@ function efSetupIKSupportInner() {
                 const animator = targetAnimation.getBoneAnimator(node);
                 if (!animator.group) animator.group = node;
                 const sourceAnimator = sourceAnimation.animators && sourceAnimation.animators[node.uuid];
-                animator.quaternion_interpolation = sourceAnimator
-                    ? sourceAnimator.quaternion_interpolation
-                    : false;
+                // A fresh visual bake stores sampled rest-Euler offsets. The generic
+                // format can play these directly, even if the source used quaternion keys.
+                animator.quaternion_interpolation = !(createdAnimation && options.visual_keying && !bakeObjects && Format.per_animator_rotation_interpolation)
+                    && !!sourceAnimator?.quaternion_interpolation;
                 channels.forEach(channel => {
                     const channelSamples = samples[node.uuid].filter(sample => Array.isArray(sample[channel]));
                     const cleanedSamples = options.clean_curves ? efCleanBakeChannel(channelSamples, channel) : channelSamples;
                     cleanedSamples.forEach(sample => {
-                        const values = sample[channel];
-                        created.push(animator.createKeyframe({x: values[0], y: values[1], z: values[2]}, sample.time, channel, false, false));
+                        // Sub-micro values can stringify as 2e-7, which the host Molang
+                        // parser evaluates as an expression. Use EpicFight's six-decimal precision.
+                        const [x, y, z] = sample[channel].map(value => roundNumber(value, 6));
+                        created.push(animator.createKeyframe({x, y, z}, sample.time, channel, false, false));
                     });
                 });
                 animator.addToTimeline();
@@ -5954,9 +6351,11 @@ function efSetupIKSupportInner() {
             constraints.forEach(node => node.remove());
             clearedConstraintBones.forEach(bone => bone.ef_constraints = []);
             if (typeof options.clear_callback === 'function') options.clear_callback();
-            Undo.finishEdit(options.undo_name || tl('ef.ik.bake_undo'), {animations: [...new Set([targetAnimation, ...affectedAnimations])], elements: affectedElements, keyframes: [...created, ...affectedKeyframes], outliner: affectedElements.length > 0});
-            editing = false;
-            Blockbench.showQuickMessage(options.success_message || tl('ef.ik.baked'));
+            if (!externalUndo) {
+                Undo.finishEdit(options.undo_name || tl('ef.ik.bake_undo'), {animations: [...new Set([targetAnimation, ...affectedAnimations])], elements: affectedElements, keyframes: [...created, ...affectedKeyframes], outliner: affectedElements.length > 0});
+                editing = false;
+                Blockbench.showQuickMessage(options.success_message || tl('ef.ik.baked'));
+            }
         } catch (error) {
             if (editing && typeof Undo.cancelEdit === 'function') Undo.cancelEdit(true);
             else if (createdAnimation && Animation.all.includes(targetAnimation)) targetAnimation.remove(false, false);
@@ -5983,12 +6382,16 @@ function efSetupIKSupportInner() {
                 bake_data: {type: 'select', label: tl('ef.ik.bake_data'), value: 'pose', options: {pose: tl('ef.ik.pose'), object: tl('ef.ik.object')}},
                 only_selected: {type: 'checkbox', label: tl('ef.ik.only_selected'), value: false, condition: result => result.bake_data === 'pose'},
                 visual_keying: {type: 'checkbox', label: tl('ef.ik.visual_keying'), value: true, condition: result => result.bake_data === 'pose'},
-                clear_constraints: {type: 'checkbox', label: tl('ef.ik.clear_constraints'), value: true, condition: result => result.bake_data === 'pose' && result.visual_keying},
+                clear_constraints: {type: 'checkbox', label: tl('ef.ik.clear_constraints'), value: !efHasChainModeData(animation), condition: result => !efHasChainModeData(animation) && result.bake_data === 'pose' && result.visual_keying},
                 clear_parents: {type: 'checkbox', label: tl('ef.ik.clear_parents'), value: false, condition: result => result.bake_data === 'object'},
-                overwrite: {type: 'checkbox', label: tl('ef.ik.overwrite'), value: true},
-                clean_curves: {type: 'checkbox', label: tl('ef.ik.clean_curves'), value: true}
+                overwrite: {type: 'checkbox', label: tl('ef.ik.overwrite'), value: !efHasChainModeData(animation), condition: () => !efHasChainModeData(animation)},
+                clean_curves: {type: 'checkbox', label: tl('ef.ik.clean_curves'), value: !efHasChainModeData(animation)}
             },
             onConfirm(result) {
+                if (efHasChainModeData(animation)) {
+                    result.overwrite = false;
+                    result.clear_constraints = false;
+                }
                 efBakeIKAction(result);
             }
         }).show();
@@ -6006,7 +6409,12 @@ function efSetupIKSupportInner() {
         category: 'animation',
         condition: () => Modes.animate && Animation.selected && efGetHumanoidRig().valid,
         searchable: true,
-        click: efRebuildHumanoidRig
+        click() {
+            Blockbench.showMessageBox({title: tl('ef.rig.rebuild'), icon: 'warning', message: tl('ef.rig.legacy_warning'),
+                buttons: [tl('dialog.cancel'), tl('ef.rig.rebuild')], cancel: 0, confirm: 0}, choice => {
+                if (choice === 1) efRebuildHumanoidRig();
+            });
+        }
     }));
 
     ikActions.push(new Action('ef_bake_humanoid_rig', {
@@ -6033,7 +6441,7 @@ function efSetupIKSupportInner() {
         }
     }));
 
-    MenuBar.addAction(ikActions[0], 'tools');
+    // Keep the destructive legacy command search-only. The ordinary entry is additive.
     MenuBar.addAction(ikActions[1], 'tools');
     MenuBar.addAction(ikActions[2], 'tools');
 
@@ -6136,30 +6544,436 @@ function efSetupIKSupportInner() {
     }));
     MenuBar.addAction(ikActions[5], 'tools');
 
-    // 切换 IK 控制器启用/禁用：禁用后可手动调整骨骼旋转
+    function efSelectedSwitchController() {
+        if (!Modes.animate || !Animation.selected) return null;
+        const node = Outliner.selected[0];
+        if (!node) return null;
+        if (node instanceof NullObject) {
+            const owner = efResolveController(node);
+            return efGetIKConfig(owner) ? owner : null;
+        }
+        if (!(node instanceof ArmatureBone)) return null;
+        const direct = efFindController(node);
+        if (direct) return direct;
+        const owners = NullObject.all.filter(handle => {
+            const config = efGetIKConfig(handle);
+            const target = config && efFindNodeByUuid(config.target);
+            return target && efCollectIKChain(target, config.chain_length).includes(node);
+        });
+        return owners.length === 1 ? owners[0] : null;
+    }
+    function efSelectedChainMode() {
+        const controller = efSelectedSwitchController();
+        return controller ? efChainMode(Animation.selected, controller) : null;
+    }
+    function efWriteMatchKey(clip, node, channel, time, values) {
+        const ba = clip.getBoneAnimator(node);
+        ba.group = node;
+        if (!ba[channel]) ba[channel] = [];
+        // Molang treats scientific notation like "2.46e-7" as an expression
+        // and can evaluate it to -7. Normalize sub-micro rounding noise to zero.
+        const numeric = values.map(v => Number(v.toFixed(6)));
+        const data = {x:numeric[0], y:numeric[1], z:numeric[2]};
+        const existing = ba[channel].find(k => Math.abs(k.time-time) < 1e-7);
+        // Replace both sides of a split key with the matched value on the COPY.
+        if (existing) existing.extend({data_points:[data]});
+        const key = existing || ba.addKeyframe({channel,time,data_points:[data]});
+        if (channel === 'rotation') key.ef_visual_rotation = true;
+        return key;
+    }
+    function efLocalRotationKey(node, quaternion) {
+        const order = node.mesh.rotation.order;
+        const e = new THREE.Euler().setFromQuaternion(quaternion, order);
+        const fix = node.mesh.fix_rotation || new THREE.Euler(0,0,0,order);
+        return ['x','y','z'].map(axis => THREE.MathUtils.radToDeg(e[axis] - fix[axis]));
+    }
+    function efWriteMatchedBoneRotation(clip, bone, time, rotation) {
+        const ba = clip.getBoneAnimator(bone);
+        const key = efWriteMatchKey(clip, bone, 'rotation', time, rotation);
+        if (!(ba.quaternion_interpolation || Format.quaternion_interpolation)) return key;
+        // Host versions differ in the key representation for quaternion interpolation.
+        // Evaluate the written key. Switch to rest-local rotation only if necessary.
+        const sampled = withAnimationSampleTime(time, () => ba.interpolate('rotation', false));
+        if (!Array.isArray(sampled)) return key;
+        const fix = bone.mesh.fix_rotation;
+        const absolute = offsets => new THREE.Quaternion().setFromEuler(new THREE.Euler(
+            fix.x + THREE.MathUtils.degToRad(offsets[0]), fix.y + THREE.MathUtils.degToRad(offsets[1]),
+            fix.z + THREE.MathUtils.degToRad(offsets[2]), fix.order));
+        const wanted = absolute(rotation);
+        if (wanted.angleTo(absolute(sampled)) <= 1e-6) return key;
+        const delta = new THREE.Quaternion().setFromEuler(fix).invert().multiply(wanted);
+        const e = new THREE.Euler().setFromQuaternion(delta, fix.order);
+        return efWriteMatchKey(clip, bone, 'rotation', time, ['x','y','z'].map(axis => THREE.MathUtils.radToDeg(e[axis])));
+    }
+    function efMatchController(clip, node, time, position, orientation) {
+        node.mesh.parent.updateWorldMatrix(true,false);
+        const local = node.mesh.parent.worldToLocal(position.clone());
+        const rotation = orientation && node.mesh.parent.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(orientation);
+        // Humanoid handles also have a master-space transform, applied after their channels.
+        if (node.ef_ik.rig === 'epicfight_humanoid' && node._ef_master_space_base_position) {
+            const base = new THREE.Matrix4().compose(node._ef_master_space_base_position, node._ef_master_space_base_quaternion, node._ef_master_space_base_scale);
+            const invFollow = base.multiply(node.mesh.matrix.clone().invert());
+            local.applyMatrix4(invFollow);
+            if (rotation) rotation.premultiply(new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().extractRotation(invFollow)));
+        }
+        const fix = node.mesh.fix_position || new THREE.Vector3().fromArray(node.position);
+        efWriteMatchKey(clip,node,'position',time,local.sub(fix).toArray());
+        if (rotation) efWriteMatchKey(clip,node,'rotation',time,efLocalRotationKey(node,rotation));
+    }
+    function efMakeEditClip(source) {
+        const data = JSON.parse(JSON.stringify(source.getUndoCopy()));
+        delete data.uuid; delete data.path; delete data.saved_name;
+        data.name = source.name + ' (FK-IK)'; data.saved = false;
+        for (const animator of Object.values(data.animators || {})) {
+            for (const key of animator.keyframes || []) delete key.uuid;
+        }
+        const clip = new Animation(data);
+        clip.ef_fk_ik_edit = {source:source.uuid, chains:{}};
+        for (const bone of ArmatureBone.all) {
+            const animator = clip.animators[bone.uuid];
+            if (animator) animator.group = bone;
+        }
+        return clip;
+    }
+    function efSwitchSelectedChainMode(requested, dragEdit, copyForGizmo = false) {
+        const controller = efSelectedSwitchController();
+        if (!controller) return false;
+        if (Timeline.playing) Timeline.pause();
+        const source = Animation.selected, cursor = Timeline.time, time = source.time;
+        const previous = efChainMode(source, controller);
+        const mode = requested || (previous === 'fk' ? 'ik' : 'fk');
+        if (mode === previous || !['ik','fk'].includes(mode)) return false;
+        const cfg = controller.ef_ik, target = efFindNodeByUuid(cfg.target);
+        if (!(target instanceof ArmatureBone)) return false;
+        const bones = efCollectIKChain(target, cfg.chain_length);
+        if (!bones.length) return false;
+        const nodes = [...new Set([...bones,target])];
+        Animator.preview();
+        const pose = nodes.map(b => ({node:b,rotation:efLocalRotationKey(b,b.mesh.quaternion)}));
+        const goal = efGetIKEffectorWorldPosition(target), orientation = target.mesh.getWorldQuaternion(new THREE.Quaternion());
+        const pole = efFindPole(controller);
+        const polePosition = pole && bones.length > 1 ? efMatchedPolePosition(bones, target, cfg) : null;
+        const newCopy = (dragEdit || copyForGizmo) && !efHasChainModeData(source);
+        const clip = newCopy ? efMakeEditClip(source) : source;
+        if (!dragEdit) {
+            // Include an empty value in the initial undo snapshot so undo clears the first mode key.
+            clip.ef_fk_ik_edit ||= {};
+            Undo.initEdit({animations:newCopy ? [] : [clip], selection:true});
+        }
+        try {
+            if (newCopy) { clip.add(false); clip.select(); Timeline.setTime(cursor); }
+            // Persist stepped mode events independently from controller and bone tracks.
+            const metadata = (clip.ef_fk_ik_edit ||= {});
+            const chains = (metadata.chains ||= {});
+            const events = (chains[controller.uuid] || []).filter(k => Math.abs(k.time-time)>1e-7);
+            events.push({time, mode, ...(dragEdit?.rotateLimb ? {whole_limb: true} : {})}); events.sort((a,b)=>a.time-b.time);
+            chains[controller.uuid] = events;
+            if (mode === 'ik') {
+                efMatchController(clip,controller,time,goal,orientation);
+                if (polePosition) {
+                    efMatchController(clip,pole,time,polePosition,null);
+                    if (dragEdit?.rotateLimb) efWriteMatchKey(clip, pole, 'rotation', time, [0, 0, 0]);
+                }
+            } else {
+                for (const value of pose) efWriteMatchedBoneRotation(clip, value.node, time, value.rotation);
+            }
+            clip.saved = false;
+            if (time > clip.length) clip.setLength(time);
+            if (mode === 'ik' && !dragEdit?.rotateLimb) BarItems.move_tool.select();
+            const nextSelection = dragEdit?.node || (mode === 'ik' || target.locked ? controller : target);
+            nextSelection.select();
+            Animator.preview();
+            if (!dragEdit) {
+                updateSelection();
+                Undo.finishEdit(tl('ef.ik.switch_mode'), {animations:[clip], selection:true});
+            }
+            Blockbench.showQuickMessage(tl(newCopy ? 'ef.ik.edit_created' : 'ef.ik.mode_matched') + ' · ' + mode.toUpperCase());
+            return true;
+        } catch (e) {
+            if (newCopy && Animation.all.includes(clip)) { clip.remove(false,false); source.select(); Timeline.setTime(cursor); }
+            if (!dragEdit) {
+                Undo.cancelEdit(true);
+                if (Undo.current_selection_save) Undo.cancelSelection(true);
+            }
+            Animator.preview(); throw e;
+        }
+    }
+    // A colored target and its pole are separate animated NullObjects. A drag
+    // changes the selected handle only; both use the target's mode on this clip.
+    function efDraggableHandle(node) {
+        if (!node || node.locked || node.visibility === false) return null;
+        const controller = efResolveController(node);
+        return efManagedChain(Animation.selected, controller) ? controller : null;
+    }
+
+    // Native arrow drags already edit the correct position channel. Activate IK
+    // on the first actual movement, before Blockbench opens its keyframe undo edit.
+    const animationTransform = typeof TransformerModule !== 'undefined' && TransformerModule.modules.animation;
+    const originalDragStart = animationTransform && animationTransform.onStart;
+    const originalDragMove = animationTransform && animationTransform.onMove;
+    const originalDragEnd = animationTransform && animationTransform.onEnd;
+    const originalDragCancel = animationTransform && animationTransform.onCancel;
+    const originalUpdateGizmo = animationTransform && animationTransform.updateGizmo;
+    let limbDrag;
+
+    function efUpdateLimbRotationGizmo(context) {
+        const result = originalUpdateGizmo.call(this, context);
+        if (result === false || Toolbox.selected.id !== 'rotate_tool') return result;
+        const node = NullObject.selected[0];
+        const controller = efDraggableHandle(node);
+        if (!controller || efFindPole(controller) !== node || efSelectedSwitchController() !== controller) return result;
+        const target = efFindNodeByUuid(controller.ef_ik.target);
+        const root = efCollectIKChain(target, controller.ef_ik.chain_length)[0];
+        if (root) {
+            const position = efGetNodeWorldPosition(root);
+            Transformer.position.copy(Transformer.parent ? Transformer.parent.worldToLocal(position) : position);
+        }
+        return result;
+    }
+
+    function efStartLimbRotation(node, controller, context) {
+        if (Timeline.playing) Timeline.pause();
+        const source = Animation.selected;
+        const cursor = Timeline.time;
+        const time = source.time;
+        const axis = context.axis === 'e' ? context.rotate_normal?.clone() : new THREE.Vector3().setComponent(context.axis_number, 1);
+        if (!axis) return;
+        if (context.axis !== 'e' && BarItems.rotation_space.value !== 'global') {
+            axis.applyQuaternion(node.mesh.getWorldQuaternion(new THREE.Quaternion()));
+        }
+        const switching = efChainMode(source, controller) === 'fk';
+        const createdClip = !efHasChainModeData(source);
+        const animations = createdClip ? [] : [source];
+        limbDrag = {node, source, cursor, time, createdClip, edit: Undo.initEdit({animations, selection:createdClip})};
+        if (switching) {
+            if (!efSwitchSelectedChainMode('ik', {node, rotateLimb:true})) {
+                efEndLimbRotation(false);
+                return;
+            }
+        } else {
+            const clip = createdClip ? efMakeEditClip(source) : source;
+            if (createdClip) { clip.add(false); clip.select(); Timeline.setTime(cursor); node.select(); }
+            if (!efChainModeEvent(clip, controller)?.whole_limb) {
+                const chains = clip.ef_fk_ik_edit.chains;
+                const events = (chains[controller.uuid] || []).filter(key => Math.abs(key.time - time) > 1e-7);
+                events.push({time, mode:'ik', whole_limb:true});
+                chains[controller.uuid] = events.sort((a, b) => a.time - b.time);
+                efWriteMatchKey(clip, node, 'rotation', time, [0, 0, 0]);
+            }
+        }
+        limbDrag.clip = Animation.selected;
+        if (createdClip) animations.push(limbDrag.clip);
+        Animator.preview();
+        const parentRotation = node.mesh.parent.getWorldQuaternion(new THREE.Quaternion());
+        limbDrag.axis = axis.applyQuaternion(parentRotation.invert()).normalize();
+        limbDrag.rotation = node.mesh.quaternion.clone();
+        limbDrag.offsets = efLocalRotationKey(node, limbDrag.rotation);
+    }
+
+    function efStartGizmoDrag(context) {
+        const handle = NullObject.selected[0];
+        const controller = efDraggableHandle(handle);
+        if (controller && efSelectedSwitchController() === controller) {
+            if (Toolbox.selected.id === 'rotate_tool' && efFindPole(controller) === handle) {
+                try { efStartLimbRotation(handle, controller, context); }
+                catch (error) { efEndLimbRotation(false); throw error; }
+                return;
+            }
+            if (Toolbox.selected.id === 'move_tool' && efChainMode(Animation.selected, controller) === 'fk') {
+                if (Timeline.playing) Timeline.pause();
+                // Match before Blockbench begins its separate position-key undo entry.
+                if (!efSwitchSelectedChainMode('ik', null, true)) return;
+                if (handle !== controller) handle.select();
+            }
+        }
+        return originalDragStart.call(this, context);
+    }
+    function efMoveGizmoDrag(context) {
+        if (limbDrag) {
+            const {clip, node, time, rotation, axis, offsets} = limbDrag;
+            if (!rotation || Animation.selected !== clip) return;
+            const step = THREE.MathUtils.degToRad(Math.trimDeg(context.value - this.previous_value));
+            rotation.premultiply(new THREE.Quaternion().setFromAxisAngle(axis, step)).normalize();
+            const values = efLocalRotationKey(node, rotation).map((value, i) => offsets[i] + Math.trimDeg(value - offsets[i]));
+            values.forEach((value, i) => offsets[i] = value);
+            const key = efWriteMatchKey(clip, node, 'rotation', time, values);
+            if (!key.selected) key.select();
+            if (time > clip.length) clip.setLength(time);
+            clip.saved = false;
+            Animator.preview();
+            return;
+        }
+        const node = NullObject.selected[0];
+        const space = limbRotationSpace.get(node);
+        const key = Keyframe.selected[0];
+        if (Toolbox.selected.id === 'move_tool' && space && key?.animator?.uuid === node.uuid && key.channel === 'position') {
+            const mesh = node.mesh;
+            const direction = new THREE.Vector3().setComponent(context.axis_number, context.value - this.previous_value);
+            const parentRotation = mesh.parent.getWorldQuaternion(new THREE.Quaternion());
+            const transformSpace = BarItems.transform_space.value;
+            if (transformSpace === 'local') direction.applyQuaternion(mesh.getWorldQuaternion(new THREE.Quaternion()));
+            else if (transformSpace !== 'global') direction.applyQuaternion(parentRotation);
+            direction.applyQuaternion(space.inverse).applyQuaternion(parentRotation.invert());
+            const delta = direction.toArray();
+            ['x', 'y', 'z'].forEach((axis, i) => key.offset(axis, Number(delta[i].toFixed(6))));
+            Animator.preview();
+            return;
+        }
+        return originalDragMove.call(this, context);
+    }
+    function efEndLimbRotation(commit) {
+        const drag = limbDrag;
+        limbDrag = null;
+        if (!drag || Undo.current_save !== drag.edit) return;
+        if (commit && drag.clip) Undo.finishEdit(tl('ef.ik.rotate_limb'));
+        else {
+            Undo.cancelEdit(true);
+            if (drag.createdClip) {
+                if (Undo.current_selection_save) Undo.cancelSelection();
+                drag.source.select();
+                Timeline.setTime(drag.cursor);
+            }
+            Animator.preview();
+        }
+    }
+    function efEndGizmoDrag(context) {
+        if (limbDrag) {
+            if (context.keep_changes) efEndLimbRotation(true);
+            return;
+        }
+        return originalDragEnd.call(this, context);
+    }
+    function efCancelGizmoDrag(context) {
+        if (limbDrag) return efEndLimbRotation(false);
+        return originalDragCancel.call(this, context);
+    }
+    if (originalDragStart) {
+        animationTransform.updateGizmo = efUpdateLimbRotationGizmo;
+        animationTransform.onStart = efStartGizmoDrag;
+        animationTransform.onMove = efMoveGizmoDrag;
+        animationTransform.onEnd = efEndGizmoDrag;
+        animationTransform.onCancel = efCancelGizmoDrag;
+    }
+
+    // Direct dragging uses the camera plane through the handle pivot. Let the
+    // regular canvas click select the node and preserve Blockbench's selection undo.
+    let handleDrag = null;
+    function efDragPlanePoint(event, drag) {
+        const rect = drag.view.canvas.getBoundingClientRect();
+        const mouse = new THREE.Vector2(2 * (event.clientX - rect.left) / rect.width - 1,
+            1 - 2 * (event.clientY - rect.top) / rect.height);
+        drag.ray.setFromCamera(mouse, drag.view.camera);
+        return drag.ray.ray.intersectPlane(drag.plane, new THREE.Vector3());
+    }
+    function efPressHandle({element: node, event}) {
+        if (handleDrag || !event || !Modes.animate || !Animation.selected || event.button !== 0 || !event.isPrimary || event.pointerType === 'touch' || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+        if (!['move_tool', 'rotate_tool'].includes(Toolbox.selected.id)) return;
+        const controller = efDraggableHandle(node);
+        if (!controller) return;
+        event.preventDefault(); // suppress the compatibility mousedown that starts camera orbit
+        const view = Preview.selected;
+        const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(view.camera.getWorldDirection(new THREE.Vector3()), efGetNodeWorldPosition(node));
+        const drag = {node, controller, view, plane, ray: new THREE.Raycaster(), pointer: event.pointerId,
+            x: event.clientX, y: event.clientY, source: Animation.selected, cursor: Timeline.time};
+        drag.start = efDragPlanePoint(event, drag);
+        if (drag.start) handleDrag = drag;
+    }
+    function efMoveHandle(event) {
+        const drag = handleDrag;
+        if (!drag || drag.pointer !== event.pointerId) return;
+        if (!event.buttons || Animation.selected !== (drag.clip || drag.source) || !Modes.animate || drag.node !== NullObject.selected[0]) {
+            efEndHandleDrag(false); return;
+        }
+        if (!drag.edit && Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 3) return;
+        const point = efDragPlanePoint(event, drag);
+        if (!point) return;
+        try {
+            if (!drag.edit) {
+                if (Timeline.playing) Timeline.pause();
+                drag.cursor = Timeline.time;
+                // Track a new copy and its first IK key in the same undo entry.
+                const switching = efChainMode(drag.source, drag.controller) === 'fk';
+                drag.createdClip = switching && !efHasChainModeData(drag.source);
+                const animations = drag.createdClip ? [] : [drag.source];
+                drag.edit = Undo.initEdit({animations, selection:drag.createdClip});
+                if (switching && !efSwitchSelectedChainMode('ik', drag)) { efEndHandleDrag(false); return; }
+                drag.clip = Animation.selected;
+                if (drag.createdClip) animations.push(drag.clip);
+                drag.time = drag.clip.time;
+                drag.origin = efGetNodeWorldPosition(drag.node);
+            }
+            const world = point.sub(drag.start).add(drag.origin);
+            const space = limbRotationSpace.get(drag.node);
+            if (space) world.sub(space.pivot).applyQuaternion(space.inverse).add(space.pivot);
+            efMatchController(drag.clip, drag.node, drag.time, world, null);
+            if (drag.time > drag.clip.length) drag.clip.setLength(drag.time);
+            drag.clip.saved = false;
+            Animator.preview();
+            Transformer.updateSelection();
+        } catch (error) {
+            efEndHandleDrag(false);
+            console.error('[EF] Controller drag failed', error);
+            Blockbench.showQuickMessage(String(error.message || error));
+        }
+    }
+    function efEndHandleDrag(commit) {
+        const drag = handleDrag;
+        handleDrag = null;
+        if (!drag?.edit || Undo.current_save !== drag.edit) return;
+        if (commit) Undo.finishEdit(tl('ef.ik.drag'));
+        else {
+            Undo.cancelEdit(true);
+            if (drag.createdClip) {
+                if (Undo.current_selection_save) Undo.cancelSelection();
+                drag.source.select(); Timeline.setTime(drag.cursor);
+            }
+            Animator.preview();
+        }
+    }
+    function efReleaseHandle(event) {
+        if (handleDrag?.pointer === event.pointerId) efEndHandleDrag(event.type === 'pointerup');
+    }
+    function efCancelHandleDrag() {
+        efEndHandleDrag(false);
+        if (limbDrag) efEndLimbRotation(false);
+    }
+    function efEscapeHandleDrag(event) {
+        if (handleDrag && event.key === 'Escape') { event.stopPropagation(); efCancelHandleDrag(); }
+    }
+    function efPressGizmoCenter(event) {
+        if (!Modes.animate || !Animation.selected || Toolbox.selected?.id !== 'move_tool' || !Transformer.visible || Transformer.hoverAxis !== 'E' || event.target !== Transformer.canvas) return;
+        efPressHandle({element: NullObject.selected[0], event});
+        if (handleDrag?.pointer === event.pointerId) event.stopPropagation();
+    }
+    Blockbench.on('canvas_select', efPressHandle);
+    document.addEventListener('pointerdown', efPressGizmoCenter, true);
+    document.addEventListener('pointermove', efMoveHandle, true);
+    document.addEventListener('pointerup', efReleaseHandle, true);
+    document.addEventListener('pointercancel', efReleaseHandle, true);
+    document.addEventListener('keydown', efEscapeHandleDrag, true);
+    window.addEventListener('blur', efCancelHandleDrag);
+    Blockbench.on('unselect_project', efCancelHandleDrag);
+    Blockbench.on('unselect_mode', efCancelHandleDrag);
+
+    globalThis.efSelectedChainMode = efSelectedChainMode;
+    globalThis.efSwitchSelectedChainMode = efSwitchSelectedChainMode;
+
+    // Both menu entries use the same non-destructive matching operation.
     ikActions.push(new Action('ef_toggle_ik_controller', {
         name: tl('ef.ik.toggle'),
         icon: 'toggle_on',
         category: 'edit',
-        condition() {
-            if (!Modes.animate || !Animation.selected) return false;
-            const selected = NullObject.selected[0];
-            const controller = efResolveController(selected) || ArmatureBone.selected.map(b => efFindController(b)).find(c => c);
-            return !!controller;
-        },
-        click() {
-            const selected = NullObject.selected[0];
-            const controller = efResolveController(selected) || ArmatureBone.selected.map(b => efFindController(b)).find(c => c);
-            const config = efGetIKConfig(controller);
-            if (!config) return;
-            Undo.initEdit({elements: [controller]});
-            config.enabled = config.enabled === false;
-            controller.ef_ik = Object.assign({}, config);
-            Undo.finishEdit(config.enabled ? tl('ef.ik.enable_undo') : tl('ef.ik.disable_undo'));
-            Animator.preview();
-            Blockbench.showQuickMessage(config.enabled ? tl('ef.ik.enabled') : tl('ef.ik.disabled'));
-        }
+        condition: () => !!efSelectedSwitchController(),
+        click: () => efSwitchSelectedChainMode()
     }));
+    const switchModeAction = new Action('ef_switch_fk_ik', {
+        name: tl('ef.ik.switch_mode'), description: tl('ef.ik.switch_mode_desc'),
+        icon: 'swap_horiz', category: 'edit',
+        condition: () => !!efSelectedSwitchController(),
+        click: () => efSwitchSelectedChainMode()
+    });
+    ikActions.push(switchModeAction);
+    MenuBar.addAction(switchModeAction, 'tools');
 
     // 编辑 IK 角度限制
     ikActions.push(new Action('ef_ik_limits', {
@@ -6334,6 +7148,15 @@ function efSetupIKSupportInner() {
         }
     }));
 
+    const safeGenerateAction = new Action('ef_generate_ik_safe', {
+        name: tl('ef.ik.generate_safe'), description: tl('ef.ik.generate_safe.desc'),
+        icon: 'accessibility_new', category: 'animation', searchable: true,
+        condition: () => (Modes.edit || Modes.animate) && ArmatureBone.all.length > 0,
+        click: efGenerateSafeIK
+    });
+    ikActions.push(safeGenerateAction);
+    MenuBar.addAction(safeGenerateAction, 'tools');
+
     function efAddIKMenuItems(menu, items) {
         if (!menu || !Array.isArray(menu.structure) || patchedIKMenus.has(menu)) return;
         const entries = [new MenuSeparator('ef_ik'), ...items];
@@ -6344,14 +7167,14 @@ function efSetupIKSupportInner() {
     const origShowContextMenu = ArmatureBone.prototype.showContextMenu;
     ArmatureBone.prototype.showContextMenu = function(event) {
         efAddIKMenuItems(this.menu, [
-            'ef_rebuild_humanoid_rig',
+            'ef_generate_ik_safe',
             'ef_bake_humanoid_rig',
             'ef_validate_humanoid_rig',
             new MenuSeparator('ef_ik_manual'),
             'ef_create_ik_controller',
             'ef_break_ik_controller',
             'ef_bake_ik_controller',
-            'ef_toggle_ik_controller',
+            'ef_switch_fk_ik',
             'ef_ik_limits'
         ]);
         return origShowContextMenu.call(this, event);
@@ -6360,7 +7183,7 @@ function efSetupIKSupportInner() {
     const origNullShowContextMenu = NullObject.prototype.showContextMenu;
     NullObject.prototype.showContextMenu = function(event) {
         efAddIKMenuItems(this.menu, [
-            'ef_toggle_ik_controller',
+            'ef_switch_fk_ik',
             'ef_ik_limits'
         ]);
         return origNullShowContextMenu.call(this, event);
@@ -6368,11 +7191,28 @@ function efSetupIKSupportInner() {
 
     return {
         cleanup() {
+            efCancelHandleDrag();
+            if (animationTransform?.onStart === efStartGizmoDrag) animationTransform.onStart = originalDragStart;
+            if (animationTransform?.onMove === efMoveGizmoDrag) animationTransform.onMove = originalDragMove;
+            if (animationTransform?.onEnd === efEndGizmoDrag) animationTransform.onEnd = originalDragEnd;
+            if (animationTransform?.onCancel === efCancelGizmoDrag) animationTransform.onCancel = originalDragCancel;
+            if (animationTransform?.updateGizmo === efUpdateLimbRotationGizmo) animationTransform.updateGizmo = originalUpdateGizmo;
+            Blockbench.removeListener('canvas_select', efPressHandle);
+            document.removeEventListener('pointerdown', efPressGizmoCenter, true);
+            document.removeEventListener('pointermove', efMoveHandle, true);
+            document.removeEventListener('pointerup', efReleaseHandle, true);
+            document.removeEventListener('pointercancel', efReleaseHandle, true);
+            document.removeEventListener('keydown', efEscapeHandleDrag, true);
+            window.removeEventListener('blur', efCancelHandleDrag);
+            Blockbench.removeListener('unselect_project', efCancelHandleDrag);
+            Blockbench.removeListener('unselect_mode', efCancelHandleDrag);
             if (nativeBakeIKAction && nativeBakeIKAction.click === efShowBakeIKDialog) nativeBakeIKAction.click = originalBakeIKClick;
             NullObjectAnimator.prototype.displayIK = origDisplayIK;
             NullObjectAnimator.prototype.displayFrame = originalNullDisplayFrame;
             NullObjectAnimator.prototype.channels = originalNullChannels;
             if (globalThis.efBakeVisualAction === efBakeIKAction) delete globalThis.efBakeVisualAction;
+            if (globalThis.efSelectedChainMode === efSelectedChainMode) delete globalThis.efSelectedChainMode;
+            if (globalThis.efSwitchSelectedChainMode === efSwitchSelectedChainMode) delete globalThis.efSwitchSelectedChainMode;
             BoneAnimator.prototype.displayRotation = origDisplayRotation;
             NullObject.preview_controller.updateTransform = originalNullUpdateTransform;
             NullObject.preview_controller.updateSelection = originalNullUpdateSelection;
@@ -6408,6 +7248,41 @@ function efSetupIKSupportInner() {
             ikProperties.forEach(property => property.delete());
         }
     };
+}
+
+function efIsRigPickingContext() {
+    if (!Modes.animate || !Project) return false;
+    const clip = Animation.selected;
+    if (Array.isArray(clip?._ef_coord_data?.time) || efHasChainModeData(clip)) return true;
+    return Project.elements.some(node =>
+        (node.type === 'armature' && (node._efImportedRig || node._efJointOrder?.length)) ||
+        (node.type === 'null_object' && node.ef_ik?.role));
+}
+
+const efModelPickTypes = new Set(['mesh', 'cube', 'spline', 'texture_mesh', 'billboard', 'bounding_box']);
+function efRigPickCandidate(object) {
+    // Bone helpers and locator sprites carry their own node UUID. Spline paths and
+    // other sub-element helpers identify the owner via element_uuid or their parent.
+    const nodes = OutlinerNode.uuids;
+    const node = nodes[object.element_uuid] || nodes[object.name] || nodes[object.parent?.name];
+    return !efModelPickTypes.has(node?.type);
+}
+
+function efRaycastRig(view, raycast, event, options) {
+    // v5.2.4's Preview.raycast has no candidate-filter option. Filter this preview's
+    // synchronous native query, before its depth ordering and hit decoding.
+    const caster = view.raycaster;
+    const intersect = caster.intersectObjects;
+    const own = Object.hasOwn(caster, 'intersectObjects');
+    caster.intersectObjects = function(objects, ...args) {
+        return intersect.call(this, objects.filter(efRigPickCandidate), ...args);
+    };
+    try {
+        return raycast.call(view, event, options);
+    } finally {
+        if (own) caster.intersectObjects = intersect;
+        else delete caster.intersectObjects;
+    }
 }
 
 function efSetupConstraintSupport() {
@@ -6656,18 +7531,25 @@ function efSetupConstraintSupport() {
         const channel = ensureArmatureWeightChannel(animator, constraint, entry);
         return animator && Array.isArray(animator[channel]) ? animator[channel] : [];
     };
-    const getConstraintKeyframesAcrossAnimations = (bone, constraint, entries) => {
+    const getConstraintKeyframesAcrossAnimations = (bone, constraint) => {
         const animations = typeof Animation !== 'undefined' && Array.isArray(Animation.all) ? Animation.all : [];
         const keyframes = [];
+        const channels = [getInfluenceChannel(constraint)];
+        if (constraint.type === 'follow_path') channels.push(getPathProgressChannel(constraint));
+        if (constraint.type === 'armature_blend' || constraint.type === 'space_switch') {
+            (Array.isArray(constraint.entries) ? constraint.entries : []).forEach(entry => channels.push(
+                constraint.type === 'armature_blend' ? getArmatureWeightChannel(constraint, entry) : getSpaceWeightChannel(constraint, entry)
+            ));
+        }
         animations.forEach(animation => {
             const animator = animation.animators && animation.animators[bone.uuid];
             if (!animator) return;
-            const influenceChannel = ensureInfluenceChannel(animator, constraint);
-            if (Array.isArray(animator[influenceChannel])) keyframes.push(...animator[influenceChannel]);
-            (entries || []).forEach(entry => {
-                const weightChannel = ensureArmatureWeightChannel(animator, constraint, entry);
-                if (Array.isArray(animator[weightChannel])) keyframes.push(...animator[weightChannel]);
+            const prefix = constraint.type === 'armature_blend' ? 'ef_armature_weight_' : constraint.type === 'space_switch' ? 'ef_space_weight_' : null;
+            const animationChannels = prefix ? [...channels, ...Object.keys(animator).filter(channel => channel.startsWith(prefix + safeChannelId(constraint.id) + '_'))] : channels;
+            animationChannels.forEach(channel => {
+                if (Array.isArray(animator[channel])) keyframes.push(...animator[channel]);
             });
+            if (Array.isArray(animator.influence)) keyframes.push(...animator.influence.filter(keyframe => keyframe.ef_constraint_id === constraint.id));
         });
         return {animations, keyframes: [...new Set(keyframes)]};
     };
@@ -7893,7 +8775,6 @@ function efSetupConstraintSupport() {
         const chain = collectSplineChain(tail, constraint.chain_length);
         const points = pathPositions(tail, constraint);
         if (chain.length < 2 || points.length < 2 || writtenBones && chain.some(bone => writtenBones.has(bone.uuid))) return;
-        if (writtenBones) chain.forEach(bone => writtenBones.add(bone.uuid));
         const interpolation = constraint.interpolation;
         const closed = constraint.closed === true;
         const lut = buildPathArcLut(points, interpolation, closed);
@@ -7913,6 +8794,7 @@ function efSetupConstraintSupport() {
             if (evaluated) samples.push({position: evaluated.position, tangent: stablePathTangent(points, distance / lut.total, interpolation, closed, evaluated.tangent)});
         });
         if (samples.length !== chain.length || samples.some(sample => !sample.tangent)) return;
+        if (writtenBones) chain.forEach(bone => writtenBones.add(bone.uuid));
         transportSplineFrames(samples);
         const offset = Array.isArray(constraint.offset) && constraint.offset.length === 3 ? new THREE.Vector3().fromArray(constraint.offset) : new THREE.Vector3();
         const rootShift = constraint.root_follow === false ? originalWorld[0].position.clone().sub(samples[0].position).sub(offset) : new THREE.Vector3();
@@ -8266,20 +9148,31 @@ function efSetupConstraintSupport() {
         try {
             if (typeof Canvas !== 'undefined' && Canvas.scene) Canvas.scene.updateMatrixWorld(true);
             const pending = ArmatureBone.all.filter(bone => getStack(bone).some(item => item && item.enabled !== false));
+            const pendingSet = new Set(pending);
+            const splineWrittenBones = new Set();
+            const splineOwners = new Map();
+            pending.forEach(owner => getStack(owner).forEach(item => {
+                if (item && item.enabled !== false && item.type === 'spline_ik') {
+                    collectSplineChain(owner, item.chain_length).forEach(member => {
+                        if (member !== owner && !splineOwners.has(member)) splineOwners.set(member, owner);
+                    });
+                }
+            }));
             const done = new Set();
-            for (let pass = 0; pass < pending.length + 1; pass++) {
+            for (let pass = 0; pass <= pending.length; pass++) {
                 let changed = false;
                 pending.forEach(bone => {
                     if (done.has(bone.uuid)) return;
                     const dependencies = getStack(bone).flatMap(item => {
-                        if (!item) return [];
+                        if (!item || item.enabled === false) return [];
                         if (['position_blend', 'rotation_blend', 'scale_blend', 'rotation_difference'].includes(item.type)) return [findNode(item.target_a), findNode(item.target_b)];
                         if (item.type === 'armature_blend') return (Array.isArray(item.entries) ? item.entries : []).map(entry => findNode(entry.target));
                         if (item.type === 'space_switch') return (Array.isArray(item.entries) ? item.entries : []).map(entry => findNode(entry.target));
                         if (['follow_path', 'clamp_to', 'spline_ik'].includes(item.type)) return (Array.isArray(item.path_points) ? item.path_points : []).map(point => findNode(point.target));
                         return [findNode(item.target)];
-                    }).filter(target => target instanceof ArmatureBone && pending.includes(target));
-                    if (dependencies.some(target => !done.has(target.uuid)) && pass < pending.length) return;
+                    }).filter(target => target instanceof ArmatureBone && target !== bone).flatMap(target => [target, splineOwners.get(target)])
+                        .filter(target => target && target !== bone && pendingSet.has(target));
+                    if (dependencies.some(target => !done.has(target.uuid))) return;
                     getStack(bone).forEach(constraint => {
                         if (!constraint || constraint.enabled === false) return;
                         const influence = influenceAt(bone, constraint);
@@ -8316,6 +9209,7 @@ function efSetupConstraintSupport() {
                 });
                 if (!changed) break;
             }
+            // Cyclic dependencies have no stable one-pass ordering; leave them at the original preview pose.
         } finally {
             applying = false;
         }
@@ -8491,22 +9385,30 @@ function efSetupConstraintSupport() {
             if (constraint.maintain_rotation_offset === true) capturePathRotationOffset(bone, constraint);
         });
     };
-    if (originalConstraintRaycast) {
-        Preview.prototype.raycast = function(event, options) {
-            const hit = originalConstraintRaycast.call(this, event, options);
-            if (!pickingTarget) return hit;
-            const target = hit && hit.element;
-            if (target && target !== pickingTarget.bone && findNode(target.uuid)) {
-                if (Number.isInteger(pickingTarget.pointIndex)) assignPathTarget(pickingTarget.bone, pickingTarget.index, pickingTarget.pointIndex, target.uuid);
-                else if (Number.isInteger(pickingTarget.armatureEntryIndex)) assignArmatureTarget(pickingTarget.bone, pickingTarget.index, pickingTarget.armatureEntryIndex, target.uuid);
-                else if (Number.isInteger(pickingTarget.entryIndex)) assignSpaceTarget(pickingTarget.bone, pickingTarget.index, pickingTarget.entryIndex, target.uuid);
-                else assignTarget(pickingTarget.bone, pickingTarget.index, target.uuid, pickingTarget.field);
-                pickingTarget = null;
-                return hit;
-            }
-            return hit;
-        };
+    function raycastForAnimation(event, options) {
+        if (pickingTarget && (!Modes.animate || selectedBone() !== pickingTarget.bone)) pickingTarget = null;
+        if (!pickingTarget) {
+            return efIsRigPickingContext()
+                ? efRaycastRig(this, originalConstraintRaycast, event, options)
+                : originalConstraintRaycast.call(this, event, options);
+        }
+        // The explicit picker can target a mesh surface. Mousemove also calls
+        // Preview.raycast, so only commit the assignment on a primary press.
+        const hit = originalConstraintRaycast.call(this, event, options);
+        if (event.type !== 'pointerdown' || event.button !== 0) return hit;
+        const target = hit && hit.element;
+        const pick = pickingTarget;
+        if (target && target !== pick.bone && findNode(target.uuid)) {
+            pickingTarget = null;
+            if (Number.isInteger(pick.pointIndex)) assignPathTarget(pick.bone, pick.index, pick.pointIndex, target.uuid);
+            else if (Number.isInteger(pick.armatureEntryIndex)) assignArmatureTarget(pick.bone, pick.index, pick.armatureEntryIndex, target.uuid);
+            else if (Number.isInteger(pick.entryIndex)) assignSpaceTarget(pick.bone, pick.index, pick.entryIndex, target.uuid);
+            else assignTarget(pick.bone, pick.index, target.uuid, pick.field);
+        }
+        // A handled click keeps the constraint owner selected, including on mouseup.
+        return {type: 'none', event};
     }
+    if (originalConstraintRaycast) Preview.prototype.raycast = raycastForAnimation;
     const sampleBone = bone => {
         const restRotation = bone.mesh.fix_rotation ? new THREE.Quaternion().setFromEuler(bone.mesh.fix_rotation) : new THREE.Quaternion();
         const delta = restRotation.invert().multiply(bone.mesh.quaternion.clone()).normalize();
@@ -8523,65 +9425,89 @@ function efSetupConstraintSupport() {
         const animation = Animation.selected;
         if (!animation) return Blockbench.showQuickMessage(tl('ef.constraint.nothing'));
         const requestedBones = new Set(bones);
-        const requestedSplineBones = new Set(ArmatureBone.all.flatMap(owner => requestedBones.has(owner) ? getStack(owner).filter(constraint => constraintBelongsToAnimation(constraint, animation) && constraint.type === 'spline_ik').flatMap(constraint => collectSplineChain(owner, constraint.chain_length)) : []));
-        bones = [...new Set([...bones, ...requestedSplineBones])].filter(bone => requestedSplineBones.has(bone) || getStack(bone).some(constraint => constraintBelongsToAnimation(constraint, animation)));
+        const requestedSplineBones = new Set(ArmatureBone.all.flatMap(owner => requestedBones.has(owner) ? getStack(owner).filter(constraint => constraint.type === 'spline_ik' && (clear || constraintBelongsToAnimation(constraint, animation))).flatMap(constraint => collectSplineChain(owner, constraint.chain_length)) : []));
+        bones = [...new Set([...bones, ...requestedSplineBones])].filter(bone => requestedSplineBones.has(bone) || getStack(bone).some(constraint => constraint && (clear || constraintBelongsToAnimation(constraint, animation))));
         if (!bones.length) return Blockbench.showQuickMessage(tl('ef.constraint.nothing'));
-        const rate = Math.clamp(Number(animation.snapping) || 20, 1, 500);
         const bakeAction = globalThis.efBakeVisualAction;
         if (typeof bakeAction !== 'function') return Blockbench.showQuickMessage(tl('ef.constraint.nothing'));
-        const armatureKeyData = clear ? bones.flatMap(bone => getStack(bone).filter(constraint => constraintBelongsToAnimation(constraint, animation) && constraint.type === 'armature_blend').map(constraint => getConstraintKeyframesAcrossAnimations(bone, constraint, constraint.entries))) : [];
-        const constraintKeys = clear ? [...new Set([
-            ...bones.flatMap(bone => getStack(bone).filter(constraint => constraintBelongsToAnimation(constraint, animation) && constraint.type !== 'armature_blend').flatMap(constraint => [
-                ...getInfluenceKeyframes(bone, constraint),
-                ...(constraint.type === 'follow_path' ? getPathProgressKeyframes(bone, constraint) : []),
-                ...(constraint.type === 'space_switch' && Array.isArray(constraint.entries) ? constraint.entries.flatMap(entry => getSpaceWeightKeyframes(bone, constraint, entry)) : [])
-            ])),
-            ...armatureKeyData.flatMap(data => data.keyframes)
-        ])] : [];
-        const affectedAnimations = [...new Set([animation, ...armatureKeyData.flatMap(data => data.animations)])];
-        const completed = bakeAction({
-            nodes: bones,
-            affected_elements: clear ? bones : [],
-            affected_keyframes: constraintKeys,
-            affected_animations: affectedAnimations,
-            bake_data: 'pose',
-            visual_keying: true,
-            frame_start: 0,
-            frame_end: Math.ceil((Number(animation.length) || 0) * rate),
-            frame_step: 1,
-            overwrite: true,
-            clean_curves: true,
-            clear_callback: clear ? () => {
-                constraintKeys.forEach(keyframe => keyframe.remove());
-                bones.forEach(bone => bone.ef_constraints = getStack(bone).filter(constraint => !constraintBelongsToAnimation(constraint, animation)));
-            } : null,
-            undo_name: tl('ef.constraint.bake_undo'),
-            success_message: tl('ef.constraint.baked')
-        });
-        if (completed) refresh();
+        const removedConstraints = clear ? bones.flatMap(bone => getStack(bone).filter(Boolean).map(constraint => ({bone, constraint}))) : [];
+        const constraintKeys = clear ? [...new Set(removedConstraints.flatMap(item => getConstraintKeyframesAcrossAnimations(item.bone, item.constraint).keyframes))] : [];
+        const affectedAnimations = clear ? Animation.all.slice() : [animation];
+        let editing = false;
+        try {
+            if (clear) {
+                Undo.initEdit({animations: affectedAnimations, elements: bones});
+                editing = true;
+            }
+            for (const targetAnimation of affectedAnimations) {
+                targetAnimation.select();
+                const rate = Math.clamp(Number(targetAnimation.snapping) || 20, 1, 500);
+                const last = targetAnimation === affectedAnimations[affectedAnimations.length - 1];
+                const completed = bakeAction({
+                    nodes: bones,
+                    affected_elements: clear && last ? bones : [],
+                    affected_keyframes: clear && last ? constraintKeys : [],
+                    affected_animations: clear && last ? affectedAnimations : [targetAnimation],
+                    external_undo: clear,
+                    bake_data: 'pose',
+                    visual_keying: true,
+                    frame_start: 0,
+                    frame_end: Math.ceil((Number(targetAnimation.length) || 0) * rate),
+                    frame_step: 1,
+                    overwrite: true,
+                    clean_curves: true,
+                    clear_callback: clear && last ? () => {
+                        constraintKeys.forEach(keyframe => keyframe.remove());
+                        bones.forEach(bone => bone.ef_constraints = []);
+                    } : null,
+                    undo_name: tl('ef.constraint.bake_undo'),
+                    success_message: tl('ef.constraint.baked')
+                });
+                if (!completed) {
+                    if (clear) throw new Error(tl('ef.constraint.nothing'));
+                    break;
+                }
+            }
+            if (clear) {
+                animation.select();
+                if (Undo.current_save) delete Undo.current_save.keyframes;
+                Undo.finishEdit(tl('ef.constraint.bake_undo'));
+                editing = false;
+                Blockbench.showQuickMessage(tl('ef.constraint.baked'));
+            }
+        } catch (error) {
+            if (editing) {
+                try {
+                    if (Undo.current_save) delete Undo.current_save.keyframes;
+                    Undo.cancelEdit(true);
+                } finally {
+                    editing = false;
+                }
+            }
+            throw error;
+        } finally {
+            animation.select();
+            Animator.preview();
+            refresh();
+        }
     };
     let panel;
     const panelComponent = {
         data() {
-            return {bone: null, stack: [], targets: [], version: 0};
+            return {bone: null, stack: [], targets: [], version: 0, ikMode: null, canGenerateIK: false};
         },
         methods: {
+            runRigAction(id) { BarItems[id]?.trigger(); refreshRigButtons(); },
             add(type) { createConstraint(type); },
             bakeSpline(index) { const item = this.bone && getStack(this.bone)[index]; if (!item || item.type !== 'spline_ik') return; const affected = new Set(collectSplineChain(this.bone, item.chain_length)); let changed = true; while (changed) { changed = false; ArmatureBone.all.forEach(owner => getStack(owner).filter(constraint => constraint.type === 'spline_ik' && constraint.enabled !== false).forEach(constraint => { const chain = collectSplineChain(owner, constraint.chain_length); if (!chain.some(bone => affected.has(bone))) return; chain.forEach(bone => { if (!affected.has(bone)) { affected.add(bone); changed = true; } }); })); } bake([...affected], false); },
             remove(index) {
                 const bone = this.bone;
                 const item = bone && getStack(bone)[index];
-                const animation = Animation.selected;
-                const allArmatureKeys = item && item.type === 'armature_blend' ? getConstraintKeyframesAcrossAnimations(bone, item, item.entries) : null;
-                const keys = item ? allArmatureKeys ? allArmatureKeys.keyframes : [
-                    ...getInfluenceKeyframes(bone, item),
-                    ...(item.type === 'follow_path' ? getPathProgressKeyframes(bone, item) : []),
-                    ...(item.type === 'space_switch' && Array.isArray(item.entries) ? item.entries.flatMap(entry => getSpaceWeightKeyframes(bone, item, entry)) : [])
-                ] : [];
+                const keyData = item ? getConstraintKeyframesAcrossAnimations(bone, item) : {animations: [], keyframes: []};
                 mutate(bone, tl('ef.constraint.remove_undo'), stack => {
                     stack.splice(index, 1);
-                    keys.forEach(keyframe => keyframe.remove());
-                }, keys.length ? {animations: allArmatureKeys ? allArmatureKeys.animations : [animation], keyframes: keys} : undefined);
+                    keyData.keyframes.forEach(keyframe => keyframe.remove());
+                }, keyData.keyframes.length ? {animations: keyData.animations, keyframes: keyData.keyframes} : undefined);
             },
             move(index, offset) { const bone = this.bone; mutate(bone, tl('ef.constraint.reorder_undo'), stack => { const item = stack.splice(index, 1)[0]; stack.splice(index + offset, 0, item); }); },
             toggle(index) { const bone = this.bone; mutate(bone, tl('ef.constraint.edit_undo'), stack => stack[index].enabled = stack[index].enabled === false); },
@@ -8792,6 +9718,10 @@ function efSetupConstraintSupport() {
             bakeAll(clear) { bake(ArmatureBone.all.slice(), clear); }
         },
         template: `<div class="ef_constraint_panel">
+            <div class="ef_constraint_group" aria-label="IK / FK">
+                <button data-ef-rig="generate" :disabled="!canGenerateIK" @click="runRigAction('ef_generate_ik_safe')">{{ tl('ef.rig.panel_generate') }}</button>
+                <button data-ef-rig="switch" :disabled="!ikMode" :title="ikMode ? '' : tl('ef.rig.panel_choose_chain')" @click="runRigAction('ef_switch_fk_ik')">{{ ikMode ? tl(ikMode === 'ik' ? 'ef.rig.panel_to_fk' : 'ef.rig.panel_to_ik') : 'FK / IK' }}</button>
+            </div>
             <div v-if="!bone" class="ef_constraint_empty">{{ tl('ef.constraint.select_bone') }}</div>
             <template v-else>
                 <div class="ef_constraint_owner">{{ bone.name }}</div>
@@ -8848,8 +9778,14 @@ function efSetupConstraintSupport() {
         component: panelComponent
     });
     const css = Blockbench.addCSS(`.ef_constraint_panel{padding:8px;display:flex;flex-direction:column;gap:8px;overflow:auto;height:100%;box-sizing:border-box}.ef_constraint_owner{font-weight:700;padding:5px 0}.ef_constraint_add,.ef_constraint_bake{display:grid;gap:6px}.ef_constraint_add details{border:1px solid var(--color-border);background:var(--color-back);border-radius:3px;padding:4px}.ef_constraint_add summary{cursor:pointer;font-weight:700;padding:4px;user-select:none}.ef_constraint_group{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:6px;padding-top:4px}.ef_constraint_add button,.ef_constraint_bake button{height:auto;min-height:44px;padding:6px 8px;line-height:1.25;white-space:normal;overflow-wrap:anywhere}.ef_constraint_stack{display:flex;flex-direction:column;gap:6px}.ef_constraint_card{border:1px solid var(--color-border);background:var(--color-back);padding:6px;display:flex;flex-direction:column;gap:5px}.ef_constraint_head{display:flex;align-items:center;gap:4px}.ef_constraint_head span{flex:1}.ef_constraint_head button{min-width:24px}.ef_constraint_card label{display:flex;align-items:center;gap:5px}.ef_constraint_card label select,.ef_constraint_card label input[type=number]{flex:1;min-width:0}.ef_constraint_checks{display:flex;gap:12px;align-items:center}.ef_constraint_limit{display:grid;gap:3px}.ef_constraint_limit>div{display:grid;grid-template-columns:18px 18px 1fr 1fr;gap:3px}.ef_constraint_limit input{min-width:0;width:100%}.ef_constraint_mapping_options,.ef_constraint_action_options,.ef_constraint_track,.ef_constraint_stretch,.ef_constraint_maintain_volume,.ef_constraint_distance,.ef_constraint_floor_drop,.ef_constraint_floor_drop_rotation,.ef_constraint_shrinkwrap,.ef_constraint_shrinkwrap_rotation,.ef_constraint_quaternion,.ef_constraint_copy_transform_options,.ef_constraint_position_blend_targets,.ef_constraint_position_blend_options,.ef_constraint_rotation_blend_targets,.ef_constraint_rotation_blend_options,.ef_constraint_scale_blend_targets,.ef_constraint_scale_blend_options{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:5px}.ef_constraint_copy_transform_channels,.ef_constraint_action_channels{display:grid;gap:5px}.ef_constraint_copy_transform_channels>div,.ef_constraint_action_channels>div{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px}.ef_constraint_copy_transform_channels>div>label:first-child,.ef_constraint_action_channels>div>label:first-child{flex:1 1 120px}.ef_constraint_position_blend_flags,.ef_constraint_position_blend_axes,.ef_constraint_rotation_blend_flags,.ef_constraint_scale_blend_flags,.ef_constraint_scale_blend_axes{display:flex;flex-wrap:wrap;gap:8px 16px}.ef_constraint_position_blend_flags label,.ef_constraint_rotation_blend_flags label,.ef_constraint_scale_blend_flags label{flex:1 1 150px}.ef_constraint_position_blend_axes b,.ef_constraint_scale_blend_axes b{margin-right:auto}.ef_constraint_position_blend_axes label,.ef_constraint_scale_blend_axes label{flex:0 0 auto}.ef_constraint_armature_header,.ef_constraint_armature_entry_head,.ef_constraint_space_header,.ef_constraint_space_entry_head,.ef_constraint_path_header,.ef_constraint_path_point_head{display:flex;align-items:center;gap:5px}.ef_constraint_armature_header b,.ef_constraint_armature_entry_head span,.ef_constraint_space_header b,.ef_constraint_space_entry_head span,.ef_constraint_path_header b,.ef_constraint_path_point_head span{flex:1}.ef_constraint_armature_entries,.ef_constraint_space_entries,.ef_constraint_path_points{display:grid;gap:6px}.ef_constraint_path_point{display:grid;gap:5px;padding:6px;border:1px solid var(--color-border);background:var(--color-ui)}.ef_constraint_path_options,.ef_constraint_path_rotation{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:5px}.ef_constraint_path_offset{display:grid;grid-template-columns:auto repeat(3,minmax(70px,1fr));gap:6px;align-items:center}.ef_constraint_path_offset label{min-width:0}.ef_constraint_path_warning{padding:5px;color:var(--color-accent);border:1px solid var(--color-accent);overflow-wrap:anywhere}.ef_constraint_armature_entry,.ef_constraint_space_entry{display:grid;gap:5px;padding:6px;border:1px solid var(--color-border);background:var(--color-ui)}.ef_constraint_armature_options{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:5px}.ef_constraint_armature_channels{display:grid;gap:5px}.ef_constraint_armature_channels>div{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px}.ef_constraint_armature_channels>div>label:first-child{flex:1 1 120px}.ef_constraint_space_actions{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:5px}.ef_constraint_space_actions button{height:auto;white-space:normal}.ef_constraint_mapping{display:grid;gap:4px;overflow-x:auto}.ef_constraint_mapping>div{display:grid;grid-template-columns:24px minmax(60px,.7fr) repeat(4,minmax(76px,1fr));gap:4px;align-items:center;min-width:430px}.ef_constraint_mapping input,.ef_constraint_mapping select{min-width:0;width:100%}.ef_constraint_mapping_head{font-size:11px;opacity:.8;text-align:center}.ef_constraint_empty{opacity:.7;padding:12px;text-align:center}@media(max-width:520px){.ef_constraint_mapping_options,.ef_constraint_action_options,.ef_constraint_track,.ef_constraint_stretch,.ef_constraint_maintain_volume,.ef_constraint_distance,.ef_constraint_floor_drop,.ef_constraint_floor_drop_rotation,.ef_constraint_shrinkwrap,.ef_constraint_shrinkwrap_rotation,.ef_constraint_quaternion,.ef_constraint_copy_transform_options,.ef_constraint_position_blend_targets,.ef_constraint_position_blend_options,.ef_constraint_rotation_blend_targets,.ef_constraint_rotation_blend_options,.ef_constraint_scale_blend_targets,.ef_constraint_scale_blend_options,.ef_constraint_armature_options,.ef_constraint_path_options,.ef_constraint_path_rotation{grid-template-columns:1fr}.ef_constraint_path_offset{grid-template-columns:1fr}.ef_constraint_mapping>div{grid-template-columns:22px 55px repeat(4,72px)}}`);
+    function refreshRigButtons() {
+        if (!panel?.vue) return;
+        panel.vue.ikMode = globalThis.efSelectedChainMode?.() || null;
+        panel.vue.canGenerateIK = !!BarItems.ef_generate_ik_safe?.conditionMet();
+    }
     const refreshHandler = () => refresh();
     function refresh() {
+        refreshRigButtons();
         const animation = typeof Animation !== 'undefined' && Animation.selected;
         ArmatureBone.all.forEach(bone => {
             const animator = animation && animation.animators && animation.animators[bone.uuid];
@@ -8870,16 +9806,18 @@ function efSetupConstraintSupport() {
     Blockbench.on('update_selection', refreshHandler);
     Blockbench.on('select_project', refreshHandler);
     Blockbench.on('update_keyframe_selection', refreshHandler);
+    Blockbench.on('display_animation_frame', refreshRigButtons);
     refresh();
     return {
         cleanup() {
             if (Animator.preview === previewWithConstraints) Animator.preview = originalPreview;
-            if (originalConstraintRaycast && Preview.prototype.raycast !== originalConstraintRaycast) Preview.prototype.raycast = originalConstraintRaycast;
+            if (originalConstraintRaycast && Preview.prototype.raycast === raycastForAnimation) Preview.prototype.raycast = originalConstraintRaycast;
             if (animatorPrototype && animatorPrototype.channels !== originalChannels) animatorPrototype.channels = originalChannels;
             pickingTarget = null;
             Blockbench.removeListener('update_selection', refreshHandler);
             Blockbench.removeListener('select_project', refreshHandler);
             Blockbench.removeListener('update_keyframe_selection', refreshHandler);
+            Blockbench.removeListener('display_animation_frame', refreshRigButtons);
             if (panel) panel.delete();
             if (css && typeof css.delete === 'function') css.delete();
             properties.forEach(property => property.delete());
@@ -8985,25 +9923,435 @@ function efSetupMeshMergeWeightSupport() {
     };
 }
 
+function createArmatureFromOutlinerGroups() {
+    if (!Project || !Project.outliner) return;
+
+    const groups = [];
+    function collectGroups(node) {
+        if (node instanceof Group) groups.push(node);
+        if (node.children) node.children.slice().forEach(collectGroups);
+    }
+    Project.outliner.forEach(collectGroups);
+
+    if (!groups.length) {
+        Blockbench.showQuickMessage(tl('ef.gen_bones.empty'));
+        return;
+    }
+
+    let armature = getArmature();
+    // 只把骨骼放进 elements；分组层级由 groups + outliner 两个 aspect 负责还原。
+    const affected = armature ? getDeformBones(armature) : [];
+    Undo.initEdit({elements: affected, groups, outliner: true, selection: true});
+
+    // 新建的骨架/骨骼需要在 finishEdit 前加入 affected，撤销时才会被移除。
+    const created = [];
+    try {
+        if (armature) {
+            // 骨架若被嵌套在待删除的分组中，先移回顶层
+            if (armature.parent !== 'root') armature.addTo();
+        } else {
+            armature = new Armature({name: (Project.name || 'Model') + '_Armature'}).addTo().init();
+            created.push(armature);
+        }
+
+        const usedBones = new Set();
+
+        const eulerOrder = getEulerOrder();
+        function toQuaternion(rotation) {
+            return new THREE.Quaternion().setFromEuler(new THREE.Euler(
+                THREE.MathUtils.degToRad(rotation[0] || 0),
+                THREE.MathUtils.degToRad(rotation[1] || 0),
+                THREE.MathUtils.degToRad(rotation[2] || 0),
+                eulerOrder
+            ));
+        }
+
+        function convertGroup(group, parentGroup, parentBone, parentQuat, depth) {
+            const origin = group.origin || [0, 0, 0];
+            const parentOrigin = (parentGroup && parentGroup.origin) || [0, 0, 0];
+            const offset = new THREE.Vector3(
+                origin[0] - parentOrigin[0],
+                origin[1] - parentOrigin[1],
+                origin[2] - parentOrigin[2]
+            );
+            // Group.origin 是绝对坐标，ArmatureBone.origin 相对父骨骼，需换算到父骨骼的局部坐标系
+            if (parentQuat) offset.applyQuaternion(parentQuat.clone().invert());
+
+            const boneParent = parentBone || armature;
+            let bone = boneParent.children.find(child => child instanceof ArmatureBone
+                && child.name === group.name && !usedBones.has(child));
+            if (!bone) {
+                bone = new ArmatureBone({
+                    name: group.name,
+                    origin: offset.toArray(),
+                    rotation: (group.rotation || [0, 0, 0]).slice(),
+                    length: 8,
+                    width: 2,
+                    connected: depth >= 2
+                });
+                bone.addTo(boneParent);
+                bone.init();
+                created.push(bone);
+            } else {
+                bone.connected = depth >= 2;
+            }
+            usedBones.add(bone);
+
+            const boneQuat = (parentQuat || new THREE.Quaternion()).clone().multiply(toQuaternion(bone.rotation));
+
+            group.children.slice().forEach(child => {
+                if (child instanceof Group) {
+                    convertGroup(child, group, bone, boneQuat, depth + 1);
+                } else if (child instanceof Armature) {
+                    child.addTo();
+                } else {
+                    // 分组被骨骼取代后，EpicFight part 名需要固化到元素上
+                    if ((child instanceof Cube || child instanceof Blockbench.Mesh) && !child._efPartName) {
+                        child._efPartName = group.name;
+                    }
+                    child.addTo(armature);
+                }
+            });
+            group.remove(false);
+        }
+
+        Project.outliner.slice().forEach(node => {
+            if (node instanceof Group) convertGroup(node, null, null, null, 0);
+            else if (node instanceof Cube || node instanceof Blockbench.Mesh) node.addTo(armature);
+        });
+
+        affected.push(...created);
+        Canvas.updateAll();
+        updateSelection();
+        Undo.finishEdit('Generate armature from model hierarchy');
+        Blockbench.showQuickMessage(tl('ef.gen_bones.done'));
+    } catch (error) {
+        Undo.cancelEdit(true);
+        throw error;
+    }
+}
+
 // ============================================================
 //  Plugin Registration
 // ============================================================
 
+
+function efSetupWeightPaint() {
+    const lockedBones = new Set();
+    const controller = Blockbench.Mesh.preview_controller;
+    const originalGeometry = controller.updateGeometry;
+    const originalFaces = controller.updateFaces;
+    const overlays = new Map();
+    const wireMaterial = new THREE.LineBasicMaterial({color: 0x29313a, depthTest: true, transparent: true, opacity: 0.75});
+    const active = () => Toolbox.selected && Toolbox.selected.id === 'ef_weight_paint' && Modes.edit;
+    let stroke = null;
+    let disposed = false;
+    let refreshPending = false;
+
+    function showWeights() {
+        if (disposed || !Project) return;
+        Canvas.updateView({elements: Blockbench.Mesh.all.filter(mesh => mesh.getArmature()), element_aspects: {geometry: true, faces: true}});
+        Blockbench.Mesh.all.forEach(mesh => {
+            if (mesh.mesh && overlays.has(mesh)) overlays.get(mesh).visible = active() && mesh.visibility;
+        });
+    }
+    controller.updateGeometry = function(mesh, ...args) {
+        originalGeometry.call(this, mesh, ...args);
+        if (!active() || !mesh.getArmature() || !mesh.mesh) return;
+        const bones = mesh.getArmature().getAllBones();
+        const bone = ArmatureBone.selected[0];
+        const colors = [];
+        for (const face of Object.values(mesh.faces)) {
+            if (face.vertices.length !== 3 && face.vertices.length !== 4) continue;
+            for (const key of face.vertices) {
+                const sum = bones.reduce((value, item) => value + Math.max(0, item.getVertexWeight(mesh, key) || 0), 0);
+                const weight = sum && bones.includes(bone) ? Math.max(0, bone.getVertexWeight(mesh, key) || 0) / sum : 0;
+                if (!weight) colors.push(0, 0.03, 0.08);
+                else if (weight < 0.25) colors.push(0, 0, weight * 4);
+                else if (weight < 0.5) colors.push(0, (weight - 0.25) * 4, 1 - (weight - 0.25) * 4);
+                else if (weight < 0.75) colors.push((weight - 0.5) * 4, 1, 0);
+                else colors.push(1, 1 - (weight - 0.75) * 4, 0);
+            }
+        }
+        mesh.mesh.geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+        mesh.mesh.material = Canvas.vertexWeightHelperMaterial;
+        let overlay = overlays.get(mesh);
+        if (!overlay || overlay.parent !== mesh.mesh) {
+            if (overlay && overlay.parent) overlay.parent.remove(overlay);
+            overlay = new THREE.LineSegments(mesh.mesh.outline.geometry, wireMaterial);
+            overlay.no_export = true;
+            overlay.raycast = () => {};
+            overlay.renderOrder = 3;
+            mesh.mesh.add(overlay);
+            overlays.set(mesh, overlay);
+        }
+        overlay.geometry = mesh.mesh.outline.geometry;
+        overlay.visible = mesh.visibility;
+    };
+    controller.updateFaces = function(mesh, ...args) {
+        originalFaces.call(this, mesh, ...args);
+        if (active() && mesh.getArmature() && mesh.mesh) mesh.mesh.material = Canvas.vertexWeightHelperMaterial;
+    };
+
+    function distributeWeights(initial, selected, locked, target) {
+        const weights = initial.map(value => Math.max(0, value || 0));
+        if (locked[selected]) return {weights, limited: false};
+        const total = weights.reduce((sum, value) => sum + value, 0);
+        if (!total && target <= 0) return {weights, limited: false};
+        const scale = total || 1;
+        const lockedSum = weights.reduce((sum, value, index) => sum + (locked[index] ? value : 0), 0);
+        const budget = Math.max(0, scale - lockedSum);
+        const freeSum = weights.reduce((sum, value, index) => sum + (index !== selected && !locked[index] ? value : 0), 0);
+        const desired = Math.max(0, Math.min(budget, target * scale));
+        const value = freeSum ? desired : budget;
+        const limited = !freeSum && Math.abs(value - desired) > 1e-7;
+        return {weights: weights.map((weight, index) => {
+            if (locked[index]) return weight;
+            if (index === selected) return value;
+            return freeSum ? weight / freeSum * (budget - value) : weight;
+        }), limited};
+    }
+    function applyWeight(mesh, key, bone, bones, target, initial, locked, warn) {
+        const result = distributeWeights(initial, bones.indexOf(bone), locked, target);
+        if (result.limited) warn();
+        let changed = false;
+        bones.forEach((item, index) => {
+            if (locked[index]) return;
+            const value = result.weights[index];
+            if (Math.abs((item.getVertexWeight(mesh, key) || 0) - value) < 1e-7) return;
+            item.setVertexWeight(mesh, key, value);
+            changed = true;
+        });
+        return changed;
+    }
+    const radius = new NumSlider('ef_weight_radius', {
+        name: '画笔半径', category: 'edit', condition: active, tool_setting: 'ef_weight_radius',
+        settings: {min: 1, max: 1024, interval: 1, default: 50}
+    });
+    const target = new NumSlider('ef_weight_target', {
+        name: '目标权重 %', category: 'edit', condition: active, tool_setting: 'ef_weight_target',
+        settings: {min: 0, max: 100, interval: 1, default: 100, show_bar: true}
+    });
+    const gradient = new Toggle('ef_weight_gradient', {
+        name: '线性渐变（选中顶点）', icon: 'gradient', category: 'edit', condition: active
+    });
+    const xray = new Toggle('ef_weight_xray', {
+        name: '穿透绘制', icon: 'disabled_visible', category: 'edit', condition: active
+    });
+    const lock = new Toggle('ef_weight_lock', {
+        name: '锁定当前骨骼', icon: 'lock', category: 'edit', condition: active,
+        onChange(value) {
+            const bone = ArmatureBone.selected[0];
+            if (!bone) return;
+            if (value) lockedBones.add(bone.uuid);
+            else lockedBones.delete(bone.uuid);
+        }
+    });
+    const toolbar = new Toolbar('ef_weight_paint_options', {
+        no_wrap: true, children: ['ef_weight_radius', 'ef_weight_target', 'ef_weight_gradient', 'ef_weight_lock', 'ef_weight_xray']
+    });
+    const syncLock = () => {
+        if (active()) {
+            const bone = ArmatureBone.selected[0];
+            lock.value = !!bone && lockedBones.has(bone.uuid);
+            lock.updateEnabledState();
+            if (!refreshPending) {
+                refreshPending = true;
+                setTimeout(() => { refreshPending = false; showWeights(); }, 0);
+            }
+        }
+    };
+    Blockbench.on('update_selection', syncLock);
+
+    const tool = new Tool('ef_weight_paint', {
+        name: 'EF 增强权重绘制', icon: 'stylus_highlighter', category: 'tools', cursor: 'crosshair',
+        toolbar: 'ef_weight_paint_options', transformerMode: 'hidden', selectElements: false,
+        modes: ['edit'], condition: {modes: ['edit'], method: () => !!Armature.all.length},
+        onSelect() { radius.update(); target.update(); showWeights(); syncLock(); },
+        onUnselect() { if (stroke) stroke.cancel(); setTimeout(showWeights, 0); },
+        onCanvasClick(data) {
+            if (stroke || data.event.button > 0) return;
+            if (data.element instanceof ArmatureBone) return data.element.select(data.event);
+            if (!Modes.edit || data.event.altKey || Pressing.overrides.alt) return;
+            const bone = ArmatureBone.selected[0];
+            if (!bone || lockedBones.has(bone.uuid)) {
+                Blockbench.showQuickMessage(bone ? '当前骨骼已锁定' : '请先选择骨骼');
+                return;
+            }
+            const mesh = gradient.value ? Blockbench.Mesh.selected[0] : data.element;
+            if (!(mesh instanceof Blockbench.Mesh) || !mesh.mesh || mesh.getArmature() !== bone.getArmature()) return;
+            if (gradient.value && data.element instanceof Blockbench.Mesh && data.element !== mesh) return;
+            const preview = Preview.selected;
+            if (!preview) return;
+            const bones = bone.getArmature().getAllBones();
+            const isGradient = gradient.value;
+            const targetValue = target.get() / 100;
+            const brushRadius = radius.get();
+            const locked = bones.map(item => lockedBones.has(item.uuid));
+            const pointerId = data.event.pointerId;
+            const bounds = preview.canvas.getBoundingClientRect();
+            const origin = {x: data.event.clientX - bounds.left, y: data.event.clientY - bounds.top};
+            const chosen = isGradient ? mesh.getSelectedVertices().filter(key => mesh.vertices[key]) : Object.keys(mesh.vertices);
+            if (!chosen.length) return;
+            const points = {};
+            const raycaster = new THREE.Raycaster();
+            const world = new THREE.Vector3();
+            const visibleMeshes = Blockbench.Mesh.all.filter(item => {
+                if (!item.visibility || !item.mesh) return false;
+                for (let node = item.mesh; node; node = node.parent) if (!node.visible) return false;
+                return true;
+            }).map(item => item.mesh);
+            visibleMeshes.forEach(object => object.updateWorldMatrix(true, false));
+            mesh.mesh.updateWorldMatrix(true, false);
+            preview.camera.updateWorldMatrix(true, false);
+            for (const key of chosen) {
+                world.fromArray(mesh.vertices[key]).applyMatrix4(mesh.mesh.matrixWorld);
+                const ndc = world.clone().project(preview.camera);
+                if (ndc.z < -1 || ndc.z > 1 || Math.abs(ndc.x) > 1 || Math.abs(ndc.y) > 1) continue;
+                if (!xray.value) {
+                    raycaster.setFromCamera(new THREE.Vector2(ndc.x, ndc.y), preview.camera);
+                    const distance = world.clone().sub(raycaster.ray.origin).dot(raycaster.ray.direction);
+                    const hit = raycaster.intersectObjects(visibleMeshes, false)[0];
+                    if (hit && hit.distance < distance - 0.001) continue;
+                }
+                points[key] = {x: (ndc.x + 1) * bounds.width / 2, y: (1 - ndc.y) * bounds.height / 2};
+            }
+            if (!Object.keys(points).length) return;
+            const initial = {};
+            for (const key of chosen) initial[key] = bones.map(item => item.getVertexWeight(mesh, key) || 0);
+            let changed = false;
+            const brushCoverage = {};
+            let warned = false;
+            const warn = () => {
+                if (warned) return;
+                warned = true;
+                Blockbench.showQuickMessage('没有其他未锁定的有效骨骼影响，保留真实可分配占比（单骨骼为 100%）');
+            };
+            let line;
+            if (isGradient) {
+                line = document.createElement('div');
+                line.style.cssText = 'position:fixed;pointer-events:none;z-index:10000;height:2px;background:#fff;box-shadow:0 0 2px #000;transform-origin:0 50%;';
+                line.style.left = data.event.clientX + 'px';
+                line.style.top = data.event.clientY + 'px';
+                document.body.appendChild(line);
+            }
+            Undo.initEdit({elements: bones, mirror_modeling: false});
+            const draw = event => {
+                if (pointerId !== undefined && event.pointerId !== pointerId) return;
+                if (!Modes.edit || Toolbox.selected !== tool || preview.controls.hasMoved) { cancel(); return; }
+                const x = event.clientX - bounds.left, y = event.clientY - bounds.top;
+                const dx = x - origin.x, dy = y - origin.y, length2 = dx * dx + dy * dy;
+                if (line) {
+                    line.style.width = Math.sqrt(length2) + 'px';
+                    line.style.transform = 'rotate(' + Math.atan2(dy, dx) + 'rad)';
+                }
+                let touched = false;
+                for (const key of chosen) {
+                    const point = points[key];
+                    if (!point) continue;
+                    let amount;
+                    if (isGradient) {
+                        amount = length2 < 1 ? 0 : Math.max(0, Math.min(1, ((point.x - origin.x) * dx + (point.y - origin.y) * dy) / length2));
+                    } else {
+                        const distance = Math.hypot(point.x - x, point.y - y);
+                        amount = Math.max(0, Math.min(1, 1 - distance / brushRadius));
+                        if (!amount || amount <= (brushCoverage[key] || 0)) continue;
+                        // 一笔内保留最大覆盖强度，避免边缘经过时反向冲淡已刷好的中心。
+                        brushCoverage[key] = amount;
+                    }
+                    const values = initial[key];
+                    const sum = values.reduce((a, b) => a + Math.max(0, b), 0);
+                    const start = sum ? values[bones.indexOf(bone)] / sum : 0;
+                    const desired = isGradient ? (length2 < 1 ? start : amount * targetValue)
+                        : start + (targetValue - start) * amount;
+                    if (applyWeight(mesh, key, bone, bones, desired, values, locked, warn)) touched = true;
+                }
+                if (touched) {
+                    changed = true;
+                    controller.updateGeometry(mesh);
+                }
+            };
+            let ended = false;
+            const finish = rollback => {
+                if (ended) return;
+                ended = true;
+                document.removeEventListener('pointermove', draw);
+                document.removeEventListener('pointerup', stop);
+                document.removeEventListener('pointercancel', cancel);
+                window.removeEventListener('blur', cancel);
+                if (line) line.remove();
+                stroke = null;
+                if (!rollback && changed) Undo.finishEdit(isGradient ? 'Paint weight gradient' : 'Paint vertex weights');
+                else Undo.cancelEdit(rollback);
+                controller.updateGeometry(mesh);
+            };
+            const stop = event => {
+                if (pointerId !== undefined && event.pointerId !== pointerId) return;
+                draw(event);
+                finish(false);
+            };
+            const cancel = event => {
+                if (event && event.type === 'pointercancel' && pointerId !== undefined && event.pointerId !== pointerId) return;
+                finish(true);
+            };
+            stroke = {cancel};
+            document.addEventListener('pointermove', draw);
+            document.addEventListener('pointerup', stop);
+            document.addEventListener('pointercancel', cancel);
+            window.addEventListener('blur', cancel);
+            if (!isGradient) draw(data.event);
+        }
+    });
+    MenuBar.addAction(tool, 'tools');
+    return {cleanup() {
+        if (stroke) stroke.cancel();
+        if (Toolbox.selected === tool) BarItems.move_tool.select();
+        Blockbench.removeListener('update_selection', syncLock);
+        showWeights();
+        disposed = true;
+        controller.updateGeometry = originalGeometry;
+        controller.updateFaces = originalFaces;
+        overlays.forEach(overlay => overlay.parent && overlay.parent.remove(overlay));
+        overlays.clear();
+        wireMaterial.dispose();
+        tool.delete();
+        radius.delete(); target.delete(); gradient.delete(); lock.delete(); xray.delete();
+        toolbar.node.remove();
+        if (typeof Toolbars !== 'undefined') delete Toolbars.ef_weight_paint_options;
+    }};
+}
+
+let efAnimationMetadataProperty = null;
+let efProjectParsedListener = null;
+function restoreEFAnimatorTargets() {
+    // .bbmodel serializes the track, not its temporary reference to the bone.
+    // Blockbench quaternion interpolation uses animator.group before the first export.
+    if (typeof Project === 'undefined' || !Project || !ArmatureBone.all) return;
+    const byId = new Map(ArmatureBone.all.map(bone => [bone.uuid, bone]));
+    for (const clip of Animation.all) {
+        if (!Array.isArray(clip._ef_coord_data?.order)) continue;
+        for (const animator of Object.values(clip.animators)) {
+            if (animator.quaternion_interpolation && byId.has(animator.uuid)) animator.group = byId.get(animator.uuid);
+        }
+    }
+}
 let efIKCleanup = null;
 let efConstraintCleanup = null;
 let efMeshMergeCleanup = null;
+let efWeightPaintCleanup = null;
 
 Plugin.register('epicfight_export', {
     title: 'EpicFight Tools',
     author: 'zi_dou',
     description: 'Import EpicFight JSON assets and export to EpicFight JSON format',
     icon: 'gamepad',
-    version: '0.4.1',
+    version: '0.4.9',
     variant: 'both',
     tags: ['Minecraft: Java Edition'],
 
     onload() {
         efRegisterTranslations();
+        efRegisterMeshMetadata();
         // Patch ArmatureBoneAnimator.interpolate 已移除 (导致画面消失)
         // 如需重新启用, 需要修复 this.group 问题
         const actImportMesh = new Action('ef_import_mesh', {
@@ -9053,6 +10401,13 @@ Plugin.register('epicfight_export', {
             click: exportEntityWithChoice
         });
 
+        const actGenBones = new Action('ef_generate_bones', {
+            name: tl('ef.gen_bones'),
+            description: tl('ef.gen_bones.desc'),
+            icon: 'account_tree',
+            click: createArmatureFromOutlinerGroups
+        });
+
         // File > Import
         MenuBar.addAction(actImportMesh, 'file.import');
         MenuBar.addAction(actImportArmature, 'file.import');
@@ -9068,19 +10423,34 @@ Plugin.register('epicfight_export', {
         MenuBar.addAction(actImportMesh, 'tools');
         MenuBar.addAction(actImportArmature, 'tools');
         MenuBar.addAction(actImportAnim, 'tools');
+        MenuBar.addAction(actGenBones, 'tools');
 
+        // Animation.getUndoCopy / extend use registered Properties for .bbmodel persistence.
+        if (!Animation.properties._ef_coord_data) {
+            efAnimationMetadataProperty = new Property(Animation, 'object', '_ef_coord_data', {exposed: false});
+        }
+        if (typeof Codecs !== 'undefined' && Codecs.project) {
+            efProjectParsedListener = Codecs.project.on('parsed', restoreEFAnimatorTargets);
+            restoreEFAnimatorTargets();
+        }
         // 注册 ArmatureBone IK 支持
         efIKCleanup = efSetupIKSupport();
         efConstraintCleanup = efSetupConstraintSupport();
         efMeshMergeCleanup = efSetupMeshMergeWeightSupport();
+        efWeightPaintCleanup = efSetupWeightPaint();
     },
 
     onunload() {
+        efUnregisterMeshMetadata();
+        if (efWeightPaintCleanup) {
+            efWeightPaintCleanup.cleanup();
+            efWeightPaintCleanup = null;
+        }
         if (efMeshMergeCleanup) {
             efMeshMergeCleanup.cleanup();
             efMeshMergeCleanup = null;
         }
-        ['ef_import_mesh', 'ef_import_armature', 'ef_import_animation', 'ef_export_model', 'ef_export_animation', 'ef_export_animation_batch', 'ef_export_entity'].forEach(function(id) {
+        ['ef_import_mesh', 'ef_import_armature', 'ef_import_animation', 'ef_export_model', 'ef_export_animation', 'ef_export_animation_batch', 'ef_export_entity', 'ef_generate_bones'].forEach(function(id) {
             const action = Action.actions[id];
             if (action) action.delete();
         });
@@ -9088,6 +10458,12 @@ Plugin.register('epicfight_export', {
             efConstraintCleanup.cleanup();
             efConstraintCleanup = null;
         }
+        if (efAnimationMetadataProperty && efAnimationMetadataProperty === Animation.properties._ef_coord_data) {
+            efAnimationMetadataProperty.delete();
+        }
+        efAnimationMetadataProperty = null;
+        efProjectParsedListener?.delete();
+        efProjectParsedListener = null;
         if (efIKCleanup) {
             efIKCleanup.cleanup();
             efIKCleanup = null;

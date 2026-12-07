@@ -1,14 +1,17 @@
 {
   "name": "epicfight-blockbench-json-addon",
-  "version": "0.1.0",
+  "version": "0.4.9",
   "description": "Export BlockBench meshes and animations to EpicFight JSON format",
   "author": "thorn-dev",
   "license": "MIT",
   "main": "epicfight_export.js",
   "scripts": {
-    "dev": "echo 'Copy epicfight_export.js to BlockBench plugins folder'"
+    "dev": "echo 'Copy epicfight_export.js to BlockBench plugins folder'",
+    "test": "node --check epicfight_export.js && node verify_merge_weights.js && node verify_mesh_roundtrip.js && node verify_animation_roundtrip.js && node verify_entity_export.js && node verify_ik_generation.js",
+    "test:ik-desktop": "node verify_ik_desktop.cjs"
   },
   "devDependencies": {
-    "pngjs": "^7.0.0"
+    "pngjs": "^7.0.0",
+    "three": "0.185.1"
   }
 }

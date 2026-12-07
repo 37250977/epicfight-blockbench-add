@@ -57,7 +57,7 @@
   - 同样可选择 `attributes` 或 `matrix` 格式
   - 适合一次性导出整套动画资产
 - `Export as EpicFight Entity JSON`
-  - 把 mesh、armature 和所有动画打包导出到同一个 JSON 文件
+  - 导出 mesh、armature，可选择在同一个 JSON 文件里包含一段动画
   - 可分别选择 armature 和 animation 的格式（`attributes` / `matrix`）
   - 可勾选 `Optimize keyframes` 去除冗余关键帧
   - 这种结构最接近 EpicFight 官方 `entity` 模型文件
@@ -76,7 +76,7 @@
   - 把网格和骨架一起导出到同一个 JSON 根对象中
   - 这种结构更接近 EpicFight 官方 `entity` 模型文件
 
-推荐优先使用 `Mesh + Armature`，这样最方便回导和整体验证。
+推荐优先使用 `Mesh + Armature`。如果原版分别导出了骨架与蒙皮网格，先将**配套的原始骨架**导入空项目，再导入 Mesh；数字权重索引按该骨架的 `joints` 顺序解释，不能用碰巧同名或层级相似的骨架代替。没有可确认的索引表时，插件会报错，不再静默丢弃权重。
 
 ### 动画导出
 
@@ -108,7 +108,7 @@
 
 ### Entity 导出
 
-`Export as EpicFight Entity JSON` 会把 **mesh + armature + 全部动画**打包到同一个 JSON 文件中，结构最接近 EpicFight 官方 `animmodels/entity/*.json`。
+`Export as EpicFight Entity JSON` 会导出 **mesh + armature + 可选的一段动画**。与 Blender 原版的当前 Action 一样，EpicFight 把 `animation` 读为一段动作的骨骼轨道列表，而不是多段动画的列表。对话框默认选中当前动画，也可以选择其他动画或「无（仅模型和骨架）」。需要整套动作时，请用批量导出，每段一个文件。
 
 弹窗选项：
 
@@ -124,7 +124,7 @@
     "vertices": { ... },
     "armature": { "joints": [...], "hierarchy": [...] },
     "armature_format": "attributes",
-    "animation": [ ... ],
+    "animation": [{ "name": "Root", "time": [0], "transform": [ ... ] }, ...],
     "format": "attributes",
     "fps": 20
 }
@@ -163,13 +163,15 @@
 
 ```json
 {
-    "positions": { "stride": 3, "count": 0, "array": [] },
-    "uvs": { "stride": 2, "count": 0, "array": [] },
-    "normals": { "stride": 3, "count": 0, "array": [] },
-    "vcounts": { "stride": 1, "count": 0, "array": [] },
-    "weights": { "stride": 1, "count": 0, "array": [] },
-    "vindices": { "stride": 1, "count": 0, "array": [] },
-    "parts": {},
+    "vertices": {
+        "positions": { "stride": 3, "count": 0, "array": [] },
+        "uvs": { "stride": 2, "count": 0, "array": [] },
+        "normals": { "stride": 3, "count": 0, "array": [] },
+        "vcounts": { "stride": 1, "count": 0, "array": [] },
+        "weights": { "stride": 1, "count": 0, "array": [] },
+        "vindices": { "stride": 1, "count": 0, "array": [] },
+        "parts": {}
+    },
     "armature_format": "attributes",
     "armature": {
         "joints": [],
@@ -187,7 +189,7 @@
     "animation": [
         {
             "name": "BoneName",
-            "time": [0.0, 0.1],
+            "time": [0.0],
             "transform": [
                 { "loc": [0, 0, 0], "rot": [1, 0, 0, 0], "sca": [1, 1, 1] }
             ]
@@ -204,7 +206,7 @@
     "animation": [
         {
             "name": "BoneName",
-            "time": [0.0, 0.1],
+            "time": [0.0],
             "transform": [
                 [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
             ]
@@ -224,9 +226,24 @@
 - 已支持批量导出所有动画为独立文件
 - 已支持把 mesh + armature + 动画打包为单个 entity JSON
 
+## 一键生成 IK 与切换 FK / IK
+
+1. 打开已有动画，暂停在要切换的帧。在「动画 → 约束」面板点「一键生成 IK」，也可以从「工具」菜单进入。标准 EpicFight 人形会补齐左右手和双腿的目标与极向控制器；其他骨架先选末端骨，可为一节或两节骨链生成控制器。新链默认使用 FK。重复生成会跳过已有或重叠的控制器。
+2. 在动画视窗里用鼠标左键直接拖动手腕或脚踝的**线框方块**，手脚会跟着鼠标在屏幕平面内移动。单击只选中控制器。首次从尚未设置 FK/IK 切换点的原动画直接拖动时，插件会匹配当前姿势，并在名称带 ` (FK-IK)` 的编辑副本上启用这条链的 IK、记录位置关键帧。已设置切换点的动画可以直接继续编辑。也可以选中方块后用移动工具（`V`）拖动轴箭头来限制方向。拖动**菱形**可调整肘、膝的弯曲方向。选中菱形，按 `R` 后拖动肩部或髋部的旋转环，可带动整条手臂或腿及末端目标一起旋转。首次从 FK 旋转时会自动匹配当前姿势，并在编辑副本启用 IK。
+3. 选中目标、极向控制器或链上的骨骼，点击 **FK → IK** 或 **IK → FK**。按钮在当前动画、当前帧匹配姿势并写入切换点。再次点击可在同一动画切回。模式持续到下一个切换点，匹配关键帧会参与相邻帧的插值。
+4. 保存 `.bbmodel` 可以继续编辑目标和切换点。需要给 EpicFight 导出时，在编辑副本上使用「工具 → 烘焙 IK」的姿态／可视烘焙，再导出生成的 `_baked` 动画。此入口会保留共享控制器和可编辑副本。
+
+## 验证
+
+在插件目录运行 `npm ci` 安装开发依赖，再运行 `npm test` 检查插件语法和网格、权重、动画、Entity 导出回归用例。加载插件本身不需要安装这些依赖。
+
+安装了 Blockbench 桌面版时，可额外用 Node 22+ 运行 `npm run test:ik-desktop`。测试使用独立临时配置并在结束后关闭该实例，可用 `BLOCKBENCH_EXE` 指定可执行文件路径，设置 `EF_TEST_ANIMMODELS` 后会加测官方 `biped` 和 `dagger_auto1`。
+
+如果本地有 EpicFight 源码，还可以运行 `node verify_game_assets.js <animmodels目录>`。它逐帧对比 `biped` 原始矩阵和插件在两种格式下导出的游戏空间变换，并解析自带骨架的实体网格；这是数据校验，不是游戏渲染测试。
+
 ## 当前限制
 
-- `Coord` 这类特殊动作轨目前仍以预览近似为主，不代表完全等价于游戏内运行时行为
+- `Coord` 随动画保存进新写出的 `.bbmodel`，导出时保留位移及轨道顺序；它不是 Blockbench 中可直接编辑的普通骨骼。旧项目如果已经用旧版丢失了 `Coord` 或缩放，需重新导入原动画，升级不能凭空恢复。
 - 少数复杂技能动画可能仍受 EpicFight 运行时代码影响，无法只靠 JSON 在 Blockbench 中百分百还原
 - 一些导出结果虽然结构正确，仍建议通过“导出后再导回”做 round-trip 验证
 
