@@ -1080,17 +1080,13 @@ function decomposeEFAnimatedMatrix(matrix, pos, quat, scale) {
 }
 
 function transformToAnimationChannels(transform, bone, applyRootCorrection) {
-    // keyframe 存储 euler(source) - euler(rest) (欧拉角相减).
-    // Blockbench interpolate() (quaternion_interpolation=true) 流程:
-    //   getFixed() = rest × setFromEuler(keyframe)  →  Q1
-    //   interpolate() = euler(Q1) - rest_euler       →  arr
-    //   displayRotation() = rest_euler + arr          →  bone.rotation
-    // 最终 bone.rotation = rest_euler + euler(rest × setFromEuler(keyframe)) - rest_euler
-    //                     = euler(rest × setFromEuler(keyframe))
-    // 用欧拉角相减时, setFromEuler(euler(source) - euler(rest)) ≈ rest⁻¹ × source (非 gimbal lock 区域),
-    // 因此 bone.rotation ≈ euler(rest × rest⁻¹ × source) = euler(source), 预览正确.
+    // keyframe 存储「相对静止旋转的局部增量」四元数对应的欧拉角.
+    // Blockbench quaternion_interpolation=true 的渲染语义 (getFixed):
+    //   Q_pose = Q_rest × Q(keyframe)
+    // 所以 MAT 矩阵要写 Q_local = Q_rest⁻¹ × Q_source, ATTR 的 basis 本身就是 Q_local.
+    // 不能写 euler(source) - euler(rest): 欧拉角相减只在单轴静止旋转时等价于四元数相除,
+    // 肩 130° / 臂 110° / 镜像骨 180° 这类复合静止旋转会整段错位.
     const rest = getBoneRestTransform(bone);
-    const restEuler = getBoneRestEulerDegrees(bone);
     if (Array.isArray(transform) || transform instanceof THREE.Matrix4) {
         let matrix = transform instanceof THREE.Matrix4 ? transform.clone() : parseEFMatrix(transform);
         const pos = new THREE.Vector3();
@@ -1103,28 +1099,17 @@ function transformToAnimationChannels(transform, bone, applyRootCorrection) {
             quat.premultiply(EF_MATRIX_ROOT_AXIS_CORRECTION);
         }
         pos.multiplyScalar(GLTF_IMPORT_UNIT_SCALE);
-        const sourceEuler = quaternionToEulerDegrees(quat);
-        const deltaEuler = [
-            roundNumber(sourceEuler[0] - restEuler[0], 6),
-            roundNumber(sourceEuler[1] - restEuler[1], 6),
-            roundNumber(sourceEuler[2] - restEuler[2], 6)
-        ];
+        const localQuat = rest.rotation.clone().invert().multiply(quat).normalize();
         const deltaPos = pos.sub(rest.position);
         return {
             position: [roundNumber(deltaPos.x, 6), roundNumber(deltaPos.y, 6), roundNumber(deltaPos.z, 6)],
-            rotation: deltaEuler,
+            rotation: quaternionToEulerDegrees(localQuat),
             scale: toFixedArray(scale.toArray())
         };
     }
     if (transform && typeof transform === 'object') {
-        const rotationQuat = makeQuaternionFromRotationValue(transform.rot);
-        const targetQuat = rest.rotation.clone().multiply(rotationQuat);
-        const targetEuler = quaternionToEulerDegrees(targetQuat);
-        const deltaEuler = [
-            roundNumber(targetEuler[0] - restEuler[0], 6),
-            roundNumber(targetEuler[1] - restEuler[1], 6),
-            roundNumber(targetEuler[2] - restEuler[2], 6)
-        ];
+        // attributes.rot 已经是父相对姿态里的 basis (相对静止的增量), 直接换欧拉角.
+        const localQuat = makeQuaternionFromRotationValue(transform.rot).normalize();
         // EpicFight ATTRIBUTES loc = rest local space delta, EpicFight 单位
         // 转换到 Blockbench parent space delta: loc × rest.rotation × GLTF_UNIT
         // 与导出 animatedComponentsToEFAttributes 对称
@@ -1134,7 +1119,7 @@ function transformToAnimationChannels(transform, bone, applyRootCorrection) {
             .multiplyScalar(GLTF_IMPORT_UNIT_SCALE);
         return {
             position: [roundNumber(locVec.x, 6), roundNumber(locVec.y, 6), roundNumber(locVec.z, 6)],
-            rotation: deltaEuler,
+            rotation: quaternionToEulerDegrees(localQuat),
             scale: toFixedArray(Array.isArray(transform.sca) ? transform.sca.map(v => Number(v) || 0) : [1, 1, 1])
         };
     }
@@ -1840,28 +1825,29 @@ function getBoneAnimatedComponentsAtTime(bone, animator, time) {
     const position = sampleAnimatorChannel(animator, time, 'position', [0, 0, 0]);
     const scale = sampleAnimatorChannel(animator, time, 'scale', [1, 1, 1]);
 
-    // 重建 source 旋转: keyframe 存储 euler(source) - euler(rest) (见 transformToAnimationChannels).
-    // 两种数据来源, 都用欧拉角相加重建: source = setFromEuler(rest_euler + keyframe) = setFromEuler(euler(source)).
-    // 必须用欧拉角相加而非四元数相乘 rest × setFromEuler(keyframe), 因为
-    // setFromEuler(euler(source) - euler(rest)) ≠ rest⁻¹ × source (gimbal lock 区域, 如镜像骨骼 Y=180°),
-    // 用四元数相乘会在左右镜像骨骼上产生方向反转.
+    // keyframe 存的是 rest 局部增量 (见 transformToAnimationChannels):
+    //   source = Q_rest × Q(keyframe)
+    // 关键帧时间点直接按该语义还原; 其余时间点 interpolate() 在四元数模式下返回
+    // euler(source) - rest_euler 的显示增量, 加回 rest_euler 即得到 source.
     const restEuler = getBoneRestEulerDegrees(bone);
-    let rotation;
     const rawRotation = getRawKeyframeRotationAtTime(animator, time);
+    let sourceQuat;
     if (rawRotation) {
-        // keyframe 时间点: 直接读取原始值 euler(source) - euler(rest), 避免 interpolate() 转换
-        rotation = rawRotation;
+        sourceQuat = rest.rotation.clone().multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(
+            THREE.MathUtils.degToRad(rawRotation[0] || 0),
+            THREE.MathUtils.degToRad(rawRotation[1] || 0),
+            THREE.MathUtils.degToRad(rawRotation[2] || 0),
+            getEulerOrder()
+        ))).normalize();
     } else {
-        // 非 keyframe 时间点: interpolate() 返回 euler(rest × interpolated_offset) - rest_euler
-        // (slerp 插值后的结果), 加 rest_euler 得到 euler(rest × interpolated_offset) = euler(source_at_t)
-        rotation = sampleAnimatorChannel(animator, time, 'rotation', [0, 0, 0]);
+        const rotation = sampleAnimatorChannel(animator, time, 'rotation', [0, 0, 0]);
+        sourceQuat = new THREE.Quaternion().setFromEuler(new THREE.Euler(
+            THREE.MathUtils.degToRad((restEuler[0] || 0) + (rotation[0] || 0)),
+            THREE.MathUtils.degToRad((restEuler[1] || 0) + (rotation[1] || 0)),
+            THREE.MathUtils.degToRad((restEuler[2] || 0) + (rotation[2] || 0)),
+            getEulerOrder()
+        ));
     }
-    const sourceQuat = new THREE.Quaternion().setFromEuler(new THREE.Euler(
-        THREE.MathUtils.degToRad((restEuler[0] || 0) + (rotation[0] || 0)),
-        THREE.MathUtils.degToRad((restEuler[1] || 0) + (rotation[1] || 0)),
-        THREE.MathUtils.degToRad((restEuler[2] || 0) + (rotation[2] || 0)),
-        getEulerOrder()
-    ));
 
     return {
         position: rest.position.clone().add(new THREE.Vector3().fromArray(position)),
