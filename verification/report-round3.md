@@ -1,5 +1,7 @@
 # 第三轮验证报告 — 统一 IK 写入入口 `efWriteRestLocalRotationKey`
 
+> 历史记录。第四轮已改为累积补丁 + 宿主 keyspace 自适应，见 `report-round4.md`。
+
 ## 1. 结论
 
 共享目录新版补丁（`epicfight-fix.patch`，sha256 `5a7f4ab7…`）在 `5994b52` 干净克隆上 `git apply --check` 通过，应用结果与共享 `epicfight_export.js`（sha256 `d6c4d469…`）**逐字节一致**；**13/13 项检查通过**，上一轮两个回退分支问题均已修复：
