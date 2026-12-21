@@ -17,7 +17,7 @@ const ikFixed = json('ik.fixed.json');
 const handkey = json('handkey.fixed.json');
 const hook = json('hook.fixed.json');
 const coord = json('coord.fixed.json');
-const compat2 = json('compat.round2.json');
+const compat2 = json('compat.round3.json');
 const compat1 = fs.existsSync(path.join(OUT, 'compat.round1.json')) ? json('compat.round1.json') : null;
 
 const rows = [];
@@ -57,8 +57,9 @@ add('optimizeKeyframes',
     && JSON.stringify(base.optimize) === JSON.stringify(fixed.optimize),
     `常量轨 5→2、变化轨 3→3；真实动画 Elbow_R 3→2；base/fixed 一致`);
 add('旧格式键导出与基线逐字节一致',
-    sameFile('legacy.matrix.json') && sameFile('legacy.attributes.json') && sameFile('legacy.matrix.optimized.json'),
-    'legacy matrix / attributes / optimized 均 byte-identical；无标记键按显示增量解释');
+    sameFile('legacy.matrix.json') && sameFile('legacy.attributes.json') && sameFile('legacy.matrix.optimized.json')
+    && fixed.legacy.taggedRotationKeys === 0 && base.legacy.taggedRotationKeys === 0,
+    'legacy matrix / attributes / optimized 均 byte-identical；未触碰的 legacy 键 0 个被打标，仍按显示增量解释');
 add('逐键标记持久化 + 旧 .bbmodel 兼容',
     fixed.persistence.savedMainTaggedKeys === 79 && fixed.persistence.taggedRotationKeysLoaded === 79
     && fixed.persistence.loadedMainMarker === 'rest-local' && fixed.persistence.mainExportDiffAfterLoad === 0
@@ -69,23 +70,29 @@ add('createKeyframe 钩子 onload/onunload',
     && !hook.unloadError && hook.restored.sameFunction && !hook.restored.hasBackup && !hook.restored.keySpaceProperty,
     `安装：替换=${hook.installed.replaced} 备份=${hook.installed.hasBackup} ef_key_space 属性=${hook.installed.keySpaceProperty}；卸载：还原=${hook.restored.sameFunction} 备份删除=${!hook.restored.hasBackup} 属性删除=${!hook.restored.keySpaceProperty}`);
 add('IK/FK 写入语义',
-    ikFixed.cases.restLocalClip_quatHost.tag === 'rest-local' && ikFixed.cases.restLocalClip_quatHost.exportErrDeg < 1e-3
+    ikFixed.hasRestLocalHelper
+    && ikFixed.cases.restLocalClip_quatHost.tag === 'rest-local' && ikFixed.cases.restLocalClip_quatHost.exportErrDeg < 1e-3
     && ikFixed.cases.matchController_restLocal_quatHost.tag === 'rest-local' && ikFixed.cases.matchController_restLocal_quatHost.exportErrDeg < 1e-3
+    && ikFixed.cases.legacyClip_quatHost.tag === 'rest-local' && ikFixed.cases.legacyClip_quatHost.exportErrDeg < 1e-3
+    && ikFixed.cases.matchController_legacy_quatHost.tag === 'rest-local' && ikFixed.cases.matchController_legacy_quatHost.exportErrDeg < 1e-3
     && ikFixed.cases.legacyClip_eulerHost.exportErrDeg < 1e-3,
-    `rest-local 直写 tag=${ikFixed.cases.restLocalClip_quatHost.tag} preview=${ikFixed.cases.restLocalClip_quatHost.previewErrDeg}° export=${ikFixed.cases.restLocalClip_quatHost.exportErrDeg}°；` +
-    `efMatchController tag=${ikFixed.cases.matchController_restLocal_quatHost.tag} export=${ikFixed.cases.matchController_restLocal_quatHost.exportErrDeg}°；` +
-    `euler 宿主 legacy 键 export=${ikFixed.cases.legacyClip_eulerHost.exportErrDeg}°`);
+    `统一入口 efWriteRestLocalRotationKey=${ikFixed.hasRestLocalHelper}；` +
+    `rest-local 直写 preview=${ikFixed.cases.restLocalClip_quatHost.previewErrDeg}° export=${ikFixed.cases.restLocalClip_quatHost.exportErrDeg}°；` +
+    `legacy 直写(0.25s) tag=${ikFixed.cases.legacyClip_quatHost.tag} export=${ikFixed.cases.legacyClip_quatHost.exportErrDeg}°（base 133.70°）；` +
+    `efMatchController legacy tag=${ikFixed.cases.matchController_legacy_quatHost.tag} export=${ikFixed.cases.matchController_legacy_quatHost.exportErrDeg}°（base 36.24°）；` +
+    `euler 宿主 legacy export=${ikFixed.cases.legacyClip_eulerHost.exportErrDeg}°`);
 
 const width = Math.max(...rows.map(r => r.name.length));
-console.log('第二轮验证结果（per-key rotation space）');
+console.log('第三轮验证结果（逐键 rotation space + 统一 IK 写入入口）');
 for (const r of rows) console.log(`${r.pass ? 'PASS' : 'FAIL'}  ${r.name.padEnd(width)}  ${r.data}`);
 
 console.log('\n附加风险探针（非判定项）');
-console.log(`- legacy（无动画标记）片段在四元数宿主上做 IK/FK 写入：预览=${ikFixed.cases.legacyClip_quatHost.previewErrDeg.toFixed(2)}°，但导出按显示增量解释 → 误差 ${ikFixed.cases.legacyClip_quatHost.exportErrDeg.toFixed(2)}°（efMatchController 同场景 ${ikFixed.cases.matchController_legacy_quatHost.exportErrDeg.toFixed(2)}°，base 为 0°）`);
-console.log(`- 第一轮构建保存的 .bbmodel（有动画标记、无逐键标记）在第二轮导出：matrix 误差 ${compat2.matrixMaxErrVsSource.toFixed(3)}` +
+console.log(`- legacy + IK/FK 回退分支已打标：直接写入 base ${ikBase.cases.legacyClip_quatHost.exportErrDeg.toFixed(2)}° / 上一轮 133.70° → 本轮 ${ikFixed.cases.legacyClip_quatHost.exportErrDeg.toFixed(2)}°；efMatchController 上一轮 36.24° → 本轮 ${ikFixed.cases.matchController_legacy_quatHost.exportErrDeg.toFixed(2)}°`);
+console.log(`- 第一轮构建保存的 .bbmodel（有动画标记、无逐键标记）在本轮导出：matrix 误差 ${compat2.matrixMaxErrVsSource.toFixed(3)}` +
     (compat1 ? `（第一轮构建 ${compat1.matrixMaxErrVsSource.toExponential(2)}）` : ''));
 console.log(`- rest-local 键在 euler-add 宿主（旧版 Blockbench）预览误差 ${ikFixed.cases.restLocalClip_eulerHost.previewErrDeg.toFixed(2)}°（导出仍正确）`);
 console.log(`- 无标记旧动画预览误差 ${maxOf(fixed.legacy, 'maxRotErrDeg').toFixed(1)}°（设计上不迁移，base 相同）`);
+console.log('- 未覆盖：真实 .bbmodel 编解码、GUI 拖拽/播放、跨动画复制粘贴、IK 烘焙对话');
 
 const failed = rows.filter(r => !r.pass);
 if (failed.length) {

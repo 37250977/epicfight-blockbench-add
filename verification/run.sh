@@ -6,7 +6,7 @@ cd "$ROOT"
 PATCH="/trae/shared/agv2_e07e045676f8fd0b9f0ca410847484e2281345bb/ef-fix-verify/epicfight-fix.patch"
 SHARED_JS="/trae/shared/agv2_e07e045676f8fd0b9f0ca410847484e2281345bb/ef-fix-verify/epicfight_export.js"
 COMMIT="5994b52dfa23cd7c5c7b16752251e03e764588c5"
-WORK="${WORK:-/tmp/ef-fix-verify-r2}"
+WORK="${WORK:-/tmp/ef-fix-verify-r3}"
 
 rm -rf "$WORK"
 mkdir -p "$WORK/base" "$WORK/fixed" "$WORK/out/base" "$WORK/out/fixed" "$WORK/deps"
@@ -36,7 +36,7 @@ for v in base fixed; do
 done
 node "verification/hook_test.cjs" "$WORK/fixed/epicfight_export.js" > "$WORK/out/hook.fixed.json"
 node "verification/coord_import_test.cjs" "$WORK/fixed/epicfight_export.js" > "$WORK/out/coord.fixed.json"
-node "verification/compat_test.cjs" "$WORK/fixed/epicfight_export.js" > "$WORK/out/compat.round2.json"
+node "verification/compat_test.cjs" "$WORK/fixed/epicfight_export.js" > "$WORK/out/compat.round3.json"
 if [ -n "${ROUND1_PLUGIN:-}" ]; then
   node "verification/compat_test.cjs" "$ROUND1_PLUGIN" > "$WORK/out/compat.round1.json"
 fi

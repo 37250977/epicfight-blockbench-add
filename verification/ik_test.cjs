@@ -22,7 +22,7 @@ function extractFunction(text, name) {
     return null;
 }
 
-const names = ['getEulerOrder', 'efWriteMatchKey', 'efLocalRotationKey', 'efDisplayDeltaToRestLocal', 'efWriteMatchedBoneRotation', 'efMatchController'];
+const names = ['getEulerOrder', 'efWriteRestLocalRotationKey', 'efWriteMatchKey', 'efLocalRotationKey', 'efDisplayDeltaToRestLocal', 'efWriteMatchedBoneRotation', 'efMatchController'];
 const texts = [];
 for (const n of names) {
     const t = extractFunction(source, n);
@@ -156,7 +156,7 @@ function caseDirect(label, marker, mode) {
     hostMode = mode;
     const bone = makeBone(rest);
     const clip = makeClip(marker);
-    const key = api.efWriteMatchedBoneRotation(clip, bone, 0.2, api.efLocalRotationKey(bone, targetLocal));
+    const key = api.efWriteMatchedBoneRotation(clip, bone, 0.25, api.efLocalRotationKey(bone, targetLocal));
     results.cases[label] = record(bone, key, targetLocal);
 }
 caseDirect('restLocalClip_quatHost', 'rest-local', MODE.quat);
@@ -175,7 +175,7 @@ function caseController(label, marker, mode) {
     const clip = makeClip(marker);
     const worldPos = new THREE.Vector3(9.5, 14.2, -20.4);
     const worldQuat = new THREE.Quaternion().setFromEuler(new THREE.Euler(0.7, 0.2, -0.3, 'ZYX'));
-    api.efMatchController(clip, bone, 0.2, worldPos, worldQuat);
+    api.efMatchController(clip, bone, 0.25, worldPos, worldQuat);
     const rotKey = clip.animators[bone.uuid].rotation[0];
     const posKey = clip.animators[bone.uuid].position[0];
     const wantedLocal = parent.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(worldQuat);

@@ -548,6 +548,7 @@ const result = {
     optimize: optimizeMetrics,
     legacy: {
         marker: legacyMarker,
+        taggedRotationKeys: Object.values(legacyAnim.animators).reduce((n, a) => n + a.rotation.filter(kf => kf.ef_key_space === 'rest-local').length, 0),
         matrix: matrixCompare(legacyMatrixTracks),
         poseFrames: legacyPose,
     },
