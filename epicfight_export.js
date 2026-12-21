@@ -1080,17 +1080,13 @@ function decomposeEFAnimatedMatrix(matrix, pos, quat, scale) {
 }
 
 function transformToAnimationChannels(transform, bone, applyRootCorrection) {
-    // keyframe 存储 euler(source) - euler(rest) (欧拉角相减).
-    // Blockbench interpolate() (quaternion_interpolation=true) 流程:
-    //   getFixed() = rest × setFromEuler(keyframe)  →  Q1
-    //   interpolate() = euler(Q1) - rest_euler       →  arr
-    //   displayRotation() = rest_euler + arr          →  bone.rotation
-    // 最终 bone.rotation = rest_euler + euler(rest × setFromEuler(keyframe)) - rest_euler
-    //                     = euler(rest × setFromEuler(keyframe))
-    // 用欧拉角相减时, setFromEuler(euler(source) - euler(rest)) ≈ rest⁻¹ × source (非 gimbal lock 区域),
-    // 因此 bone.rotation ≈ euler(rest × rest⁻¹ × source) = euler(source), 预览正确.
+    // keyframe 存储「相对静止旋转的局部增量」四元数对应的欧拉角.
+    // Blockbench quaternion_interpolation=true 的渲染语义 (getFixed):
+    //   Q_pose = Q_rest × Q(keyframe)
+    // 所以 MAT 矩阵要写 Q_local = Q_rest⁻¹ × Q_source, ATTR 的 basis 本身就是 Q_local.
+    // 不能写 euler(source) - euler(rest): 欧拉角相减只在单轴静止旋转时等价于四元数相除,
+    // 肩 130° / 臂 110° / 镜像骨 180° 这类复合静止旋转会整段错位.
     const rest = getBoneRestTransform(bone);
-    const restEuler = getBoneRestEulerDegrees(bone);
     if (Array.isArray(transform) || transform instanceof THREE.Matrix4) {
         let matrix = transform instanceof THREE.Matrix4 ? transform.clone() : parseEFMatrix(transform);
         const pos = new THREE.Vector3();
@@ -1103,28 +1099,17 @@ function transformToAnimationChannels(transform, bone, applyRootCorrection) {
             quat.premultiply(EF_MATRIX_ROOT_AXIS_CORRECTION);
         }
         pos.multiplyScalar(GLTF_IMPORT_UNIT_SCALE);
-        const sourceEuler = quaternionToEulerDegrees(quat);
-        const deltaEuler = [
-            roundNumber(sourceEuler[0] - restEuler[0], 6),
-            roundNumber(sourceEuler[1] - restEuler[1], 6),
-            roundNumber(sourceEuler[2] - restEuler[2], 6)
-        ];
+        const localQuat = rest.rotation.clone().invert().multiply(quat).normalize();
         const deltaPos = pos.sub(rest.position);
         return {
             position: [roundNumber(deltaPos.x, 6), roundNumber(deltaPos.y, 6), roundNumber(deltaPos.z, 6)],
-            rotation: deltaEuler,
+            rotation: quaternionToEulerDegrees(localQuat),
             scale: toFixedArray(scale.toArray())
         };
     }
     if (transform && typeof transform === 'object') {
-        const rotationQuat = makeQuaternionFromRotationValue(transform.rot);
-        const targetQuat = rest.rotation.clone().multiply(rotationQuat);
-        const targetEuler = quaternionToEulerDegrees(targetQuat);
-        const deltaEuler = [
-            roundNumber(targetEuler[0] - restEuler[0], 6),
-            roundNumber(targetEuler[1] - restEuler[1], 6),
-            roundNumber(targetEuler[2] - restEuler[2], 6)
-        ];
+        // attributes.rot 已经是父相对姿态里的 basis (相对静止的增量), 直接换欧拉角.
+        const localQuat = makeQuaternionFromRotationValue(transform.rot).normalize();
         // EpicFight ATTRIBUTES loc = rest local space delta, EpicFight 单位
         // 转换到 Blockbench parent space delta: loc × rest.rotation × GLTF_UNIT
         // 与导出 animatedComponentsToEFAttributes 对称
@@ -1134,7 +1119,7 @@ function transformToAnimationChannels(transform, bone, applyRootCorrection) {
             .multiplyScalar(GLTF_IMPORT_UNIT_SCALE);
         return {
             position: [roundNumber(locVec.x, 6), roundNumber(locVec.y, 6), roundNumber(locVec.z, 6)],
-            rotation: deltaEuler,
+            rotation: quaternionToEulerDegrees(localQuat),
             scale: toFixedArray(Array.isArray(transform.sca) ? transform.sca.map(v => Number(v) || 0) : [1, 1, 1])
         };
     }
@@ -1227,6 +1212,8 @@ function importEpicFightAnimationData(data, fileName, animationNameOverride) {
     // Select the imported animation immediately
     Animation.selected = animation;
     animation.selected = true;
+    // 新导入的动画关键帧存「rest 局部四元数」. 旧 .bbmodel 没有该标记, 仍按欧拉差语义处理.
+    animation._ef_key_rotation_space = 'rest-local';
 
     // The loader consumes its root flag on Coord or the first known joint, even for
     // ATTRIBUTES tracks. Keep their order with the raw Coord samples across .bbmodel saves.
@@ -1333,7 +1320,11 @@ function importEpicFightAnimationData(data, fileName, animationNameOverride) {
                 // No benefit in adding a constant identity channel, but when scale does
                 // change keep its identity keys too (they define the interpolation).
                 if (channel === 'scale' && entry.scale.every(k => k.x === 1 && k.y === 1 && k.z === 1)) continue;
-                const frames = entry[channel].map(data => new Blockbench.Keyframe(data, null, animator));
+                const frames = entry[channel].map(data => {
+                    const frame = new Blockbench.Keyframe(data, null, animator);
+                    if (channel === 'rotation') frame.ef_key_space = 'rest-local';
+                    return frame;
+                });
                 if (!animator[channel]) animator[channel] = [];
                 animator[channel].push(...frames);
                 createdKeyframes.push(...frames);
@@ -1840,28 +1831,37 @@ function getBoneAnimatedComponentsAtTime(bone, animator, time) {
     const position = sampleAnimatorChannel(animator, time, 'position', [0, 0, 0]);
     const scale = sampleAnimatorChannel(animator, time, 'scale', [1, 1, 1]);
 
-    // 重建 source 旋转: keyframe 存储 euler(source) - euler(rest) (见 transformToAnimationChannels).
-    // 两种数据来源, 都用欧拉角相加重建: source = setFromEuler(rest_euler + keyframe) = setFromEuler(euler(source)).
-    // 必须用欧拉角相加而非四元数相乘 rest × setFromEuler(keyframe), 因为
-    // setFromEuler(euler(source) - euler(rest)) ≠ rest⁻¹ × source (gimbal lock 区域, 如镜像骨骼 Y=180°),
-    // 用四元数相乘会在左右镜像骨骼上产生方向反转.
+    // 旋转关键帧有两种来源, 必须按关键帧维度区分:
+    //   ef_key_space === 'rest-local': 插件写入/已换算, source = Q_rest × Q(key)
+    //   其余(未标记):                 Blockbench 面板/旧版本手工写入的「显示增量」,
+    //                                  source = setFromEuler(rest + key) (旧 .bbmodel 行为不变)
+    // 非关键帧时间点走 interpolate(), 它返回显示偏移, 加回 rest 即得显示姿态.
     const restEuler = getBoneRestEulerDegrees(bone);
-    let rotation;
-    const rawRotation = getRawKeyframeRotationAtTime(animator, time);
-    if (rawRotation) {
-        // keyframe 时间点: 直接读取原始值 euler(source) - euler(rest), 避免 interpolate() 转换
-        rotation = rawRotation;
+    const rawKey = findRawRotationKey(animator, time);
+    let sourceQuat;
+    if (rawKey && rawKey.space === 'rest-local') {
+        sourceQuat = rest.rotation.clone().multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(
+            THREE.MathUtils.degToRad(rawKey.values[0] || 0),
+            THREE.MathUtils.degToRad(rawKey.values[1] || 0),
+            THREE.MathUtils.degToRad(rawKey.values[2] || 0),
+            getEulerOrder()
+        ))).normalize();
+    } else if (rawKey) {
+        sourceQuat = new THREE.Quaternion().setFromEuler(new THREE.Euler(
+            THREE.MathUtils.degToRad((restEuler[0] || 0) + (rawKey.values[0] || 0)),
+            THREE.MathUtils.degToRad((restEuler[1] || 0) + (rawKey.values[1] || 0)),
+            THREE.MathUtils.degToRad((restEuler[2] || 0) + (rawKey.values[2] || 0)),
+            getEulerOrder()
+        ));
     } else {
-        // 非 keyframe 时间点: interpolate() 返回 euler(rest × interpolated_offset) - rest_euler
-        // (slerp 插值后的结果), 加 rest_euler 得到 euler(rest × interpolated_offset) = euler(source_at_t)
-        rotation = sampleAnimatorChannel(animator, time, 'rotation', [0, 0, 0]);
+        const rotation = sampleAnimatorChannel(animator, time, 'rotation', [0, 0, 0]);
+        sourceQuat = new THREE.Quaternion().setFromEuler(new THREE.Euler(
+            THREE.MathUtils.degToRad((restEuler[0] || 0) + (rotation[0] || 0)),
+            THREE.MathUtils.degToRad((restEuler[1] || 0) + (rotation[1] || 0)),
+            THREE.MathUtils.degToRad((restEuler[2] || 0) + (rotation[2] || 0)),
+            getEulerOrder()
+        ));
     }
-    const sourceQuat = new THREE.Quaternion().setFromEuler(new THREE.Euler(
-        THREE.MathUtils.degToRad((restEuler[0] || 0) + (rotation[0] || 0)),
-        THREE.MathUtils.degToRad((restEuler[1] || 0) + (rotation[1] || 0)),
-        THREE.MathUtils.degToRad((restEuler[2] || 0) + (rotation[2] || 0)),
-        getEulerOrder()
-    ));
 
     return {
         position: rest.position.clone().add(new THREE.Vector3().fromArray(position)),
@@ -1870,19 +1870,123 @@ function getBoneAnimatedComponentsAtTime(bone, animator, time) {
     };
 }
 
-// 直接读取 keyframe 时间点的原始 offset 旋转值, 绕过 interpolate 的欧拉角转换
-function getRawKeyframeRotationAtTime(animator, time) {
+// 读取 keyframe 时间点的原始旋转值及其语义. 未标记的一律按 Blockbench 面板的
+// 「显示增量」解释, 与旧 .bbmodel 的欧拉相加完全一致.
+function findRawRotationKey(animator, time) {
     if (!animator || !animator.rotation || !animator.rotation.length) return null;
     const epsilon = 1e-4;
     for (const kf of animator.rotation) {
-        if (Math.abs(kf.time - time) <= epsilon) {
-            // A matched quaternion key may encode a rest-local rotation. The host
-            // interpolator converts that key back to its displayed Euler offset.
-            if (kf.ef_visual_rotation) return null;
-            return withAnimationSampleTime(time, () => ['x', 'y', 'z'].map(axis => Number(kf.calc(axis, 0)) || 0));
-        }
+        if (Math.abs(kf.time - time) > epsilon) continue;
+        return withAnimationSampleTime(time, () => ({
+            values: ['x', 'y', 'z'].map(axis => Number(kf.calc(axis, 0)) || 0),
+            space: kf.ef_key_space === 'rest-local' ? 'rest-local' : 'display'
+        }));
     }
     return null;
+}
+
+// 「显示增量」(euler(target) - fix) -> 「rest 局部增量」(euler(Q_rest⁻¹ × Q_target)), 单位: 度.
+// Blockbench 5.x 四元数插值下关键帧按 Q_rest × Q(key) 还原, 手工关键帧若不换算,
+// 加键瞬间预览就会跳, 所以加键/改键后要写回 rest 局部表示.
+function efDisplayDeltaToRestLocal(node, rotation) {
+    const fix = (node && node.mesh && node.mesh.fix_rotation) || new THREE.Euler(0, 0, 0, getEulerOrder());
+    const absolute = offsets => new THREE.Quaternion().setFromEuler(new THREE.Euler(
+        fix.x + THREE.MathUtils.degToRad(offsets[0] || 0),
+        fix.y + THREE.MathUtils.degToRad(offsets[1] || 0),
+        fix.z + THREE.MathUtils.degToRad(offsets[2] || 0), fix.order));
+    const delta = new THREE.Quaternion().setFromEuler(fix).invert().multiply(absolute(rotation));
+    const e = new THREE.Euler().setFromQuaternion(delta, fix.order);
+    return ['x', 'y', 'z'].map(axis => THREE.MathUtils.radToDeg(e[axis]));
+}
+
+// 插件自身写入关键帧时置位, 避免把已经是 rest 局部的值再换算一次
+let efSuppressHandKeyConversion = false;
+
+// 把 Blockbench 手工写入的旋转关键帧(显示增量)换算成 rest 局部增量.
+// 只在 rest-local 动画上生效; 复制/粘贴(值为 Keyframe)与插件自身写入直接跳过.
+function efNormalizeHandKeyframe(animator, keyframe, value, channel) {
+    if (efSuppressHandKeyConversion || channel !== 'rotation' || !keyframe) return;
+    const animation = animator && animator.animation;
+    if (!animation || animation._ef_key_rotation_space !== 'rest-local') return;
+    if (typeof Keyframe !== 'undefined' && value instanceof Keyframe) {
+        keyframe.ef_key_space = value.ef_key_space;
+        return;
+    }
+    const group = animator.group || (typeof animator.getGroup === 'function' ? animator.getGroup() : null);
+    if (!group || !group.mesh || !group.mesh.fix_rotation) return;
+    const point = keyframe.data_points && keyframe.data_points[0];
+    if (!point) return;
+    const display = ['x', 'y', 'z'].map(axis => parseFloat(point[axis]));
+    if (display.some(number => !Number.isFinite(number))) return;
+    const local = efDisplayDeltaToRestLocal(group, display);
+    efSuppressHandKeyConversion = true;
+    try {
+        keyframe.extend({data_points: [{x: local[0], y: local[1], z: local[2]}]});
+        keyframe.ef_key_space = 'rest-local';
+    } finally {
+        efSuppressHandKeyConversion = false;
+    }
+}
+
+// IK/FK 写入关键帧: 把「显示增量」换算成 rest 局部并打标, 与预览(Q_rest × Q(key))和
+// 导出语义保持一致. legacy 动画经兼容探针回退时也走这里, 不再留下未打标的 rest 局部值.
+function efWriteRestLocalRotationKey(clip, bone, time, rotation) {
+    const animator = clip.getBoneAnimator(bone);
+    animator.group = bone;
+    if (!animator.rotation) animator.rotation = [];
+    const local = efDisplayDeltaToRestLocal(bone, rotation).map(value => Number(value.toFixed(6)));
+    const data = {x: local[0], y: local[1], z: local[2]};
+    const existing = animator.rotation.find(keyframe => Math.abs(keyframe.time - time) < 1e-7);
+    if (existing) existing.extend({data_points: [data]});
+    const key = existing || animator.addKeyframe({channel: 'rotation', time, data_points: [data]});
+    key.ef_visual_rotation = false;
+    key.ef_key_space = 'rest-local';
+    return key;
+}
+
+// 插件写入非旋转通道(或 legacy 显示增量旋转)的通用入口
+function efWriteMatchKey(clip, node, channel, time, values) {
+    const ba = clip.getBoneAnimator(node);
+    ba.group = node;
+    if (!ba[channel]) ba[channel] = [];
+    // Molang treats scientific notation like "2.46e-7" as an expression
+    // and can evaluate it to -7. Normalize sub-micro rounding noise to zero.
+    const numeric = values.map(v => Number(v.toFixed(6)));
+    const data = {x: numeric[0], y: numeric[1], z: numeric[2]};
+    const existing = ba[channel].find(k => Math.abs(k.time - time) < 1e-7);
+    if (existing) existing.extend({data_points: [data]});
+    const key = existing || ba.addKeyframe({channel, time, data_points: [data]});
+    if (channel === 'rotation') key.ef_visual_rotation = true;
+    return key;
+}
+
+function efLocalRotationKey(node, quaternion) {
+    const order = node.mesh.rotation.order;
+    const e = new THREE.Euler().setFromQuaternion(quaternion, order);
+    const fix = node.mesh.fix_rotation || new THREE.Euler(0, 0, 0, order);
+    return ['x', 'y', 'z'].map(axis => THREE.MathUtils.radToDeg(e[axis] - fix[axis]));
+}
+
+// IK/FK 旋转写入: 统一入口. rest-local 动画直写; legacy 动画先按旧语义写, 再探针回读,
+// 宿主按四元数解释(Q_rest × Q(key))时改写为 rest 局部并打标.
+function efWriteMatchedBoneRotation(clip, bone, time, rotation) {
+    const ba = clip.getBoneAnimator(bone);
+    const quaternionMode = !!(ba.quaternion_interpolation || Format.quaternion_interpolation);
+    const fix = bone.mesh.fix_rotation || new THREE.Euler(0, 0, 0, getEulerOrder());
+    const absolute = offsets => new THREE.Quaternion().setFromEuler(new THREE.Euler(
+        fix.x + THREE.MathUtils.degToRad(offsets[0]), fix.y + THREE.MathUtils.degToRad(offsets[1]),
+        fix.z + THREE.MathUtils.degToRad(offsets[2]), fix.order));
+    if (quaternionMode && clip._ef_key_rotation_space === 'rest-local') {
+        return efWriteRestLocalRotationKey(clip, bone, time, rotation);
+    }
+    const key = efWriteMatchKey(clip, bone, 'rotation', time, rotation);
+    if (!quaternionMode) return key;
+    // 旧 .bbmodel 或未知宿主的兼容探针: 写入后回读, 必要时改写成 rest 局部(并打标)
+    const sampled = withAnimationSampleTime(time, () => ba.interpolate('rotation', false));
+    if (!Array.isArray(sampled)) return key;
+    const wanted = absolute(rotation);
+    if (wanted.angleTo(absolute(sampled)) <= 1e-6) return key;
+    return efWriteRestLocalRotationKey(clip, bone, time, rotation);
 }
 
 function withAnimationSampleTime(time, sample) {
@@ -6328,22 +6432,37 @@ function efSetupIKSupportInner() {
                 node.preview_controller.updateTransform(node);
             });
             const created = [];
+            // 目标动画若已是 rest-local 语义 (新导入的动画), 烘焙写入也必须用 rest 局部增量,
+            // 否则 Blockbench 5.x 会按 Q_rest × Q(key) 播放成错误姿势.
+            const restLocalKeys = targetAnimation._ef_key_rotation_space === 'rest-local';
             nodes.forEach(node => {
                 const animator = targetAnimation.getBoneAnimator(node);
                 if (!animator.group) animator.group = node;
                 const sourceAnimator = sourceAnimation.animators && sourceAnimation.animators[node.uuid];
                 // A fresh visual bake stores sampled rest-Euler offsets. The generic
                 // format can play these directly, even if the source used quaternion keys.
-                animator.quaternion_interpolation = !(createdAnimation && options.visual_keying && !bakeObjects && Format.per_animator_rotation_interpolation)
-                    && !!sourceAnimator?.quaternion_interpolation;
+                animator.quaternion_interpolation = restLocalKeys ? true :
+                    (!(createdAnimation && options.visual_keying && !bakeObjects && Format.per_animator_rotation_interpolation)
+                    && !!sourceAnimator?.quaternion_interpolation);
                 channels.forEach(channel => {
                     const channelSamples = samples[node.uuid].filter(sample => Array.isArray(sample[channel]));
                     const cleanedSamples = options.clean_curves ? efCleanBakeChannel(channelSamples, channel) : channelSamples;
                     cleanedSamples.forEach(sample => {
+                        const values = channel === 'rotation' && restLocalKeys
+                            ? efDisplayDeltaToRestLocal(node, sample.rotation)
+                            : sample[channel];
                         // Sub-micro values can stringify as 2e-7, which the host Molang
                         // parser evaluates as an expression. Use EpicFight's six-decimal precision.
-                        const [x, y, z] = sample[channel].map(value => roundNumber(value, 6));
-                        created.push(animator.createKeyframe({x, y, z}, sample.time, channel, false, false));
+                        const [x, y, z] = values.map(value => roundNumber(value, 6));
+                        // 这些值已按目标动画语义写好, 不再经过手工键换算
+                        efSuppressHandKeyConversion = true;
+                        try {
+                            const handKey = animator.createKeyframe({x, y, z}, sample.time, channel, false, false);
+                            if (channel === 'rotation' && restLocalKeys && handKey) handKey.ef_key_space = 'rest-local';
+                            created.push(handKey);
+                        } finally {
+                            efSuppressHandKeyConversion = false;
+                        }
                     });
                 });
                 animator.addToTimeline();
@@ -6566,45 +6685,6 @@ function efSetupIKSupportInner() {
         const controller = efSelectedSwitchController();
         return controller ? efChainMode(Animation.selected, controller) : null;
     }
-    function efWriteMatchKey(clip, node, channel, time, values) {
-        const ba = clip.getBoneAnimator(node);
-        ba.group = node;
-        if (!ba[channel]) ba[channel] = [];
-        // Molang treats scientific notation like "2.46e-7" as an expression
-        // and can evaluate it to -7. Normalize sub-micro rounding noise to zero.
-        const numeric = values.map(v => Number(v.toFixed(6)));
-        const data = {x:numeric[0], y:numeric[1], z:numeric[2]};
-        const existing = ba[channel].find(k => Math.abs(k.time-time) < 1e-7);
-        // Replace both sides of a split key with the matched value on the COPY.
-        if (existing) existing.extend({data_points:[data]});
-        const key = existing || ba.addKeyframe({channel,time,data_points:[data]});
-        if (channel === 'rotation') key.ef_visual_rotation = true;
-        return key;
-    }
-    function efLocalRotationKey(node, quaternion) {
-        const order = node.mesh.rotation.order;
-        const e = new THREE.Euler().setFromQuaternion(quaternion, order);
-        const fix = node.mesh.fix_rotation || new THREE.Euler(0,0,0,order);
-        return ['x','y','z'].map(axis => THREE.MathUtils.radToDeg(e[axis] - fix[axis]));
-    }
-    function efWriteMatchedBoneRotation(clip, bone, time, rotation) {
-        const ba = clip.getBoneAnimator(bone);
-        const key = efWriteMatchKey(clip, bone, 'rotation', time, rotation);
-        if (!(ba.quaternion_interpolation || Format.quaternion_interpolation)) return key;
-        // Host versions differ in the key representation for quaternion interpolation.
-        // Evaluate the written key. Switch to rest-local rotation only if necessary.
-        const sampled = withAnimationSampleTime(time, () => ba.interpolate('rotation', false));
-        if (!Array.isArray(sampled)) return key;
-        const fix = bone.mesh.fix_rotation;
-        const absolute = offsets => new THREE.Quaternion().setFromEuler(new THREE.Euler(
-            fix.x + THREE.MathUtils.degToRad(offsets[0]), fix.y + THREE.MathUtils.degToRad(offsets[1]),
-            fix.z + THREE.MathUtils.degToRad(offsets[2]), fix.order));
-        const wanted = absolute(rotation);
-        if (wanted.angleTo(absolute(sampled)) <= 1e-6) return key;
-        const delta = new THREE.Quaternion().setFromEuler(fix).invert().multiply(wanted);
-        const e = new THREE.Euler().setFromQuaternion(delta, fix.order);
-        return efWriteMatchKey(clip, bone, 'rotation', time, ['x','y','z'].map(axis => THREE.MathUtils.radToDeg(e[axis])));
-    }
     function efMatchController(clip, node, time, position, orientation) {
         node.mesh.parent.updateWorldMatrix(true,false);
         const local = node.mesh.parent.worldToLocal(position.clone());
@@ -6618,7 +6698,7 @@ function efSetupIKSupportInner() {
         }
         const fix = node.mesh.fix_position || new THREE.Vector3().fromArray(node.position);
         efWriteMatchKey(clip,node,'position',time,local.sub(fix).toArray());
-        if (rotation) efWriteMatchKey(clip,node,'rotation',time,efLocalRotationKey(node,rotation));
+        if (rotation) efWriteMatchedBoneRotation(clip, node, time, efLocalRotationKey(node, rotation));
     }
     function efMakeEditClip(source) {
         const data = JSON.parse(JSON.stringify(source.getUndoCopy()));
@@ -10322,6 +10402,8 @@ function efSetupWeightPaint() {
 }
 
 let efAnimationMetadataProperty = null;
+let efKeyRotationSpaceProperty = null;
+let efKeySpaceProperty = null;
 let efProjectParsedListener = null;
 function restoreEFAnimatorTargets() {
     // .bbmodel serializes the track, not its temporary reference to the bone.
@@ -10429,6 +10511,29 @@ Plugin.register('epicfight_export', {
         if (!Animation.properties._ef_coord_data) {
             efAnimationMetadataProperty = new Property(Animation, 'object', '_ef_coord_data', {exposed: false});
         }
+        // 关键帧旋转语义标记: 'rest-local' 为新格式; 旧 .bbmodel 无此值, 按欧拉差(legacy)处理.
+        if (!Animation.properties._ef_key_rotation_space) {
+            efKeyRotationSpaceProperty = new Property(Animation, 'string', '_ef_key_rotation_space', {exposed: false});
+        }
+        // 关键帧级语义标记: 'rest-local' 表示该键存的是 Q_rest⁻¹×Q_source; 未标记按显示增量处理.
+        if (typeof Keyframe !== 'undefined' && !Keyframe.properties.ef_key_space) {
+            efKeySpaceProperty = new Property(Keyframe, 'string', 'ef_key_space', {exposed: false});
+        }
+        // 时间轴手工加键/改键: Blockbench 写入的是「显示增量」, 而 rest-local 动画按
+        // Q_rest × Q(key) 播放. 统一在加键后换算成 rest 局部, 保证加键不跳、导出不偏.
+        if (typeof GeneralAnimator !== 'undefined' && GeneralAnimator.prototype && !GeneralAnimator.prototype.ef_original_createKeyframe) {
+            const efOriginalCreateKeyframe = GeneralAnimator.prototype.createKeyframe;
+            GeneralAnimator.prototype.ef_original_createKeyframe = efOriginalCreateKeyframe;
+            GeneralAnimator.prototype.createKeyframe = function(value, time, channel, undo, select) {
+                const keyframe = efOriginalCreateKeyframe.call(this, value, time, channel, undo, select);
+                try {
+                    efNormalizeHandKeyframe(this, keyframe, value, channel);
+                } catch (error) {
+                    console.error('[EpicFight] failed to normalize hand keyframe', error);
+                }
+                return keyframe;
+            };
+        }
         if (typeof Codecs !== 'undefined' && Codecs.project) {
             efProjectParsedListener = Codecs.project.on('parsed', restoreEFAnimatorTargets);
             restoreEFAnimatorTargets();
@@ -10462,6 +10567,19 @@ Plugin.register('epicfight_export', {
             efAnimationMetadataProperty.delete();
         }
         efAnimationMetadataProperty = null;
+        if (efKeyRotationSpaceProperty && efKeyRotationSpaceProperty === Animation.properties._ef_key_rotation_space) {
+            efKeyRotationSpaceProperty.delete();
+        }
+        efKeyRotationSpaceProperty = null;
+        if (efKeySpaceProperty && typeof Keyframe !== 'undefined' && efKeySpaceProperty === Keyframe.properties.ef_key_space) {
+            efKeySpaceProperty.delete();
+        }
+        efKeySpaceProperty = null;
+        if (GeneralAnimator && GeneralAnimator.prototype && GeneralAnimator.prototype.ef_original_createKeyframe) {
+            GeneralAnimator.prototype.createKeyframe = GeneralAnimator.prototype.ef_original_createKeyframe;
+            delete GeneralAnimator.prototype.ef_original_createKeyframe;
+        }
+        efSuppressHandKeyConversion = false;
         efProjectParsedListener?.delete();
         efProjectParsedListener = null;
         if (efIKCleanup) {
