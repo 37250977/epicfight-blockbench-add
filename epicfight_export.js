@@ -5,26 +5,6 @@
  * then exports mesh, armature, and animation in EpicFight JSON format.
  */
 
-// #region debug-point A:runtime-report
-function debugReport(hypothesisId, location, msg, data) {
-    try {
-        fetch('http://127.0.0.1:7777/event', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                sessionId: 'epicfight-tools',
-                runId: 'post-fix',
-                hypothesisId: hypothesisId,
-                location: location,
-                msg: '[DEBUG] ' + msg,
-                data: data || {},
-                ts: Date.now()
-            })
-        }).catch(function() {});
-    } catch (e) {}
-}
-// #endregion
-
 const GLTF_IMPORT_UNIT_SCALE = 16;
 const IMPORTED_ARMATURE_BONE_WIDTH_MIN = 1.1;
 const IMPORTED_ARMATURE_BONE_WIDTH_MAX = 1.8;
@@ -427,13 +407,6 @@ function createBlockBenchFromImportData(importData, fileName) {
     let armature = importData.existingArmature || null;
     const boneMap = Object.create(null);
     if (armature) for (const bone of getDeformBones(armature)) boneMap[bone.name] = bone;
-    // #region debug-point C:create-start
-    debugReport('C', 'epicfight_export.js:createBlockBenchFromImportData', 'Create Blockbench start', {
-        meshes: importData && importData.meshes ? importData.meshes.length : -1,
-        bones: importData && importData.armature && importData.armature.bones ? importData.armature.bones.length : -1,
-        fileName: fileName
-    });
-    // #endregion
 
     // Create Armature first
     const preserveBoneRotation = !!(importData && importData.preserveBoneRotation);
@@ -445,21 +418,10 @@ function createBlockBenchFromImportData(importData, fileName) {
             if (!childBonesByParent[parentName]) childBonesByParent[parentName] = [];
             childBonesByParent[parentName].push(boneData);
         }
-        // #region debug-point C:armature-before-create
-        debugReport('C', 'epicfight_export.js:createBlockBenchFromImportData', 'Armature before create', {
-            boneCount: importData.armature.bones.length
-        });
-        // #endregion
         armature = new Armature({ name: fileName + '_Armature' }).addTo().init();
         armature._efImportedRig = true; // Armature-only JSON can omit the optional joint order.
-        // #region debug-point C:armature-after-create
-        debugReport('C', 'epicfight_export.js:createBlockBenchFromImportData', 'Armature after create', {
-            armatureName: armature && armature.name
-        });
-        // #endregion
 
         // Create all bones
-        let firstPassCount = 0;
         for (const boneData of importData.armature.bones) {
             const childBones = childBonesByParent[boneData.name] || [];
             const bone = new ArmatureBone({
@@ -491,78 +453,22 @@ function createBlockBenchFromImportData(importData, fileName) {
                     bone.rotation = [0, 0, 0];
                 }
             }
-            // #region debug-point C:bone-transform-sample
-            if (firstPassCount < 3) {
-                debugReport('C', 'epicfight_export.js:createBlockBenchFromImportData', 'Bone transform sample', {
-                    boneName: boneData.name,
-                    origin: bone.origin.slice(),
-                    rotation: bone.rotation.slice(),
-                    hasWorldMatrix: !!boneData.worldMatrix
-                });
-            }
-            // #endregion
 
             boneMap[boneData.name] = bone;
-            firstPassCount++;
-            // #region debug-point C:first-bone-pass
-            if (firstPassCount === 1 || firstPassCount % 10 === 0) {
-                debugReport('C', 'epicfight_export.js:createBlockBenchFromImportData', 'Bone first pass progress', {
-                    firstPassCount: firstPassCount,
-                    boneName: boneData.name
-                });
-            }
-            // #endregion
         }
-        // #region debug-point C:first-bone-pass-end
-        debugReport('C', 'epicfight_export.js:createBlockBenchFromImportData', 'Bone first pass end', {
-            firstPassCount: firstPassCount
-        });
-        // #endregion
 
         // Second pass: parent bones
-        let secondPassCount = 0;
         for (const boneData of importData.armature.bones) {
             const bone = boneMap[boneData.name];
             let parent = (boneData.parentName && boneMap[boneData.parentName]) || armature;
             if (parent === bone) {
                 parent = armature;
-                // #region debug-point C:self-parent-guard
-                debugReport('C', 'epicfight_export.js:createBlockBenchFromImportData', 'Self parent guard triggered', {
-                    boneName: boneData.name,
-                    parentName: boneData.parentName
-                });
-                // #endregion
             }
-            // #region debug-point C:bone-before-init
-            if (secondPassCount < 3 || secondPassCount % 10 === 0) {
-                debugReport('C', 'epicfight_export.js:createBlockBenchFromImportData', 'Bone before init', {
-                    secondPassCount: secondPassCount + 1,
-                    boneName: boneData.name,
-                    parentName: parent && parent.name ? parent.name : 'armature'
-                });
-            }
-            // #endregion
             bone.addTo(parent).init();
-
-            secondPassCount++;
-            // #region debug-point C:bone-after-init
-            if (secondPassCount <= 3 || secondPassCount % 10 === 0) {
-                debugReport('C', 'epicfight_export.js:createBlockBenchFromImportData', 'Bone after init', {
-                    secondPassCount: secondPassCount,
-                    boneName: boneData.name,
-                    actualParentName: bone.parent && bone.parent !== 'root' && bone.parent.name ? bone.parent.name : 'root'
-                });
-            }
-            // #endregion
         }
         if (importData.armature.jointOrder?.length) {
             armature._efJointOrder = importData.armature.jointOrder.map(name => boneMap[name].uuid);
         }
-        // #region debug-point C:second-bone-pass-end
-        debugReport('C', 'epicfight_export.js:createBlockBenchFromImportData', 'Bone second pass end', {
-            secondPassCount: secondPassCount
-        });
-        // #endregion
 
         // Switch rotation space to global for intuitive Z rotation editing
         if (typeof BarItems !== 'undefined' && BarItems && BarItems.rotation_space && typeof BarItems.rotation_space.change === 'function') {
@@ -572,14 +478,6 @@ function createBlockBenchFromImportData(importData, fileName) {
 
     // Create Meshes
     for (const geo of importData.meshes) {
-        // #region debug-point C:mesh-before-create
-        debugReport('C', 'epicfight_export.js:createBlockBenchFromImportData', 'Mesh before create', {
-            meshName: geo.name || (fileName + '_Mesh'),
-            positionCount: geo.positions ? geo.positions.length / 3 : 0,
-            polygonCount: geo.polygons ? geo.polygons.length : 0,
-            targetParent: armature ? armature.name : 'root'
-        });
-        // #endregion
         mesh = new Blockbench.Mesh({
             name: geo.name || (fileName + '_Mesh'),
             visibility: true
@@ -592,13 +490,6 @@ function createBlockBenchFromImportData(importData, fileName) {
         mesh.vertices = {};
         mesh.faces = {};
         mesh.seams = {};
-        // #region debug-point C:mesh-after-create
-        debugReport('C', 'epicfight_export.js:createBlockBenchFromImportData', 'Mesh after create', {
-            meshName: mesh && mesh.name,
-            parentType: mesh && mesh.parent && mesh.parent !== 'root' ? mesh.parent.type : 'root',
-            armatureName: mesh && typeof mesh.getArmature === 'function' && mesh.getArmature() ? mesh.getArmature().name : null
-        });
-        // #endregion
 
         // Build vertices
         const posArray = geo.positions;
@@ -620,14 +511,6 @@ function createBlockBenchFromImportData(importData, fileName) {
             mesh.vertices[key] = [x, y, z];
             transformedPositions.push(x, y, z);
         }
-        // #region debug-point C:mesh-bounds-sample
-        debugReport('C', 'epicfight_export.js:createBlockBenchFromImportData', 'Mesh bounds sample', {
-            meshName: mesh.name,
-            sourceBounds: computeBoundsFromFlatPositions(posArray),
-            transformedBounds: computeBoundsFromFlatPositions(transformedPositions),
-            hasModelMatrix: !!geo.modelMatrix
-        });
-        // #endregion
 
         // Build faces from polygons
         let createdFaces = 0;
@@ -671,15 +554,6 @@ function createBlockBenchFromImportData(importData, fileName) {
             }
             mesh.addFaces(face);
             createdFaces++;
-            // #region debug-point C:create-heartbeat
-            if (createdFaces % 500 === 0) {
-                debugReport('C', 'epicfight_export.js:createBlockBenchFromImportData', 'Create faces heartbeat', {
-                    meshName: mesh.name,
-                    createdFaces: createdFaces,
-                    vertices: Object.keys(mesh.vertices).length
-                });
-            }
-            // #endregion
         }
 
         // Assign vertex weights (from top-level vertexWeights map, keyed by vertex index)
@@ -713,21 +587,8 @@ function createBlockBenchFromImportData(importData, fileName) {
                 mesh.preview_controller.updateUV(mesh);
             }
         }
-        // #region debug-point C:create-mesh-end
-        debugReport('C', 'epicfight_export.js:createBlockBenchFromImportData', 'Create mesh end', {
-            meshName: mesh.name,
-            vertices: Object.keys(mesh.vertices).length,
-            faces: Object.keys(mesh.faces || {}).length
-        });
-        // #endregion
     }
 
-    // #region debug-point C:create-end
-    debugReport('C', 'epicfight_export.js:createBlockBenchFromImportData', 'Create Blockbench end', {
-        hasMesh: !!mesh,
-        hasArmature: !!armature
-    });
-    // #endregion
     return { mesh, armature };
 }
 
