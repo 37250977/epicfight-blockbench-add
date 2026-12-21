@@ -1212,7 +1212,8 @@ function importEpicFightAnimationData(data, fileName, animationNameOverride) {
     // Select the imported animation immediately
     Animation.selected = animation;
     animation.selected = true;
-    // 新导入的动画关键帧存「rest 局部四元数」. 旧 .bbmodel 没有该标记, 仍按欧拉差语义处理.
+    // 关键帧先按「rest 局部四元数」写, 导入末尾再由宿主实际语义定稿 (见 efApplyHostRotationKeySpace).
+    // 旧 .bbmodel 没有该标记, 仍按欧拉差语义处理.
     animation._ef_key_rotation_space = 'rest-local';
 
     // The loader consumes its root flag on Coord or the first known joint, even for
@@ -1339,6 +1340,9 @@ function importEpicFightAnimationData(data, fileName, animationNameOverride) {
         }
 
         animation.setLength(maxTime);
+        // 关键帧先按 rest-local 落盘, 再由宿主实际语义定稿 (4.x / 关闭四元数插值的主机
+        // 会把 rest-local 键当成欧拉增量, 必须改写成显示增量, 否则预览整段错位)
+        efApplyHostRotationKeySpace(animation, boneByName);
 
         // 方案 A: 不再在此处立即调用 Animator.preview()
         // 改由上层 importEpicFightAnimation 在所有文件导入完成后统一延迟预览
@@ -1885,6 +1889,141 @@ function findRawRotationKey(animator, time) {
     return null;
 }
 
+// ---------------------------------------------------------------------------
+// 宿主旋转关键帧语义探测
+//
+// 同一份旋转关键帧在 Blockbench 里有两种互斥解释, 差异在静止旋转非零的骨骼上
+// 可达 100° 以上 (biped 的肩 90°/腿 180°/根 90° 全部错位), 且不能按版本号假设:
+//   'rest-local': 四元数插值 (5.x + quaternion_interpolation)
+//                 Keyframe.getFixed() = Q_rest × Q(key), displayRotation 再抵消 rest
+//                 => 显示姿态 = Q_rest × Q(key)
+//   'display'   : 欧拉角相加 (4.x, 或关闭四元数插值 / 格式不支持 per-animator)
+//                 => 显示姿态 = euler(Q_rest + key)
+// 所以导入后必须按宿主实际行为落键, 否则一边正确一边全错.
+// ---------------------------------------------------------------------------
+function efKeyQuaternionFromDegrees(values) {
+    return new THREE.Quaternion().setFromEuler(new THREE.Euler(
+        THREE.MathUtils.degToRad((values && values[0]) || 0),
+        THREE.MathUtils.degToRad((values && values[1]) || 0),
+        THREE.MathUtils.degToRad((values && values[2]) || 0),
+        getEulerOrder()
+    ));
+}
+
+// 宿主按四元数解释时的显示姿态四元数
+function efRestLocalDisplayQuaternion(node, values) {
+    return getBoneRestTransform(node).rotation.clone()
+        .multiply(efKeyQuaternionFromDegrees(values)).normalize();
+}
+
+// 探测失败时按宿主能力位兜底
+function efFormatRotationKeySpace(animator) {
+    if (typeof Format === 'undefined' || !Format) return 'rest-local';
+    if (Format.per_animator_rotation_interpolation) {
+        return animator && animator.quaternion_interpolation === false ? 'display' : 'rest-local';
+    }
+    return Format.quaternion_interpolation === true ? 'rest-local' : 'display';
+}
+
+// 拿已写入的 rest-local 关键帧去问宿主: 它按哪种语义还原.
+// 选静止旋转最大的骨骼, 避免 rest≈0 时两种语义无差别.
+function efProbeHostRotationKeySpace(animation, boneByName) {
+    const candidates = [];
+    for (const bone of Object.values(boneByName || {})) {
+        if (!bone) continue;
+        const animator = animation.animators ? animation.animators[bone.uuid] : null;
+        if (!animator || !Array.isArray(animator.rotation) || !animator.rotation.length) continue;
+        const spread = Math.max(...getBoneRestEulerDegrees(bone).map(Math.abs));
+        candidates.push({bone, animator, spread});
+    }
+    candidates.sort((a, b) => b.spread - a.spread);
+    for (const {bone, animator, spread} of candidates.slice(0, 8)) {
+        // 静止旋转或键值本身接近 0 时两种语义结果相同, 无法区分, 换下一个候选
+        if (spread < 5) continue;
+        if (!animator.group) animator.group = bone;
+        const keyframe = animator.rotation[0];
+        if (!keyframe) continue;
+        const time = Number(keyframe.time) || 0;
+        const values = withAnimationSampleTime(time, () => ['x', 'y', 'z'].map(axis => Number(keyframe.calc(axis, 0)) || 0));
+        if (Math.sqrt(values[0] * values[0] + values[1] * values[1] + values[2] * values[2]) < 5) continue;
+        let sampled;
+        try {
+            sampled = withAnimationSampleTime(time, () => animator.interpolate('rotation', false));
+        } catch (e) {
+            continue;
+        }
+        if (!Array.isArray(sampled)) continue;
+        const restEuler = getBoneRestEulerDegrees(bone);
+        const displayed = new THREE.Quaternion().setFromEuler(new THREE.Euler(
+            THREE.MathUtils.degToRad(restEuler[0] + (Number(sampled[0]) || 0)),
+            THREE.MathUtils.degToRad(restEuler[1] + (Number(sampled[1]) || 0)),
+            THREE.MathUtils.degToRad(restEuler[2] + (Number(sampled[2]) || 0)),
+            getEulerOrder()
+        ));
+        if (efRestLocalDisplayQuaternion(bone, values).angleTo(displayed) <= 1e-3) {
+            return 'rest-local';
+        }
+        // 宿主把键值原样相加 => 欧拉角语义
+        if (sampled.every((value, index) => Math.abs((Number(value) || 0) - values[index]) <= 1e-3)) {
+            return 'display';
+        }
+    }
+    return null;
+}
+
+// rest-local 键 -> 显示增量键: key' = euler(Q_rest × Q(key)) - rest_euler
+// 改完后关键帧不再带 ef_key_space 标记, 导出按「显示增量」还原, 两边仍对称.
+function efConvertAnimationRotationsToDisplaySpace(animation) {
+    const animators = animation && animation.animators;
+    if (!animators) return 0;
+    let converted = 0;
+    for (const uuid of Object.keys(animators)) {
+        const animator = animators[uuid];
+        if (!animator || !Array.isArray(animator.rotation) || !animator.rotation.length) continue;
+        const node = animator.group || (typeof OutlinerNode !== 'undefined' ? OutlinerNode.uuids[uuid] : null);
+        if (!node) continue;
+        const restEuler = getBoneRestEulerDegrees(node);
+        for (const keyframe of animator.rotation) {
+            const points = Array.isArray(keyframe.data_points) ? keyframe.data_points : [];
+            if (!points.length) continue;
+            keyframe.extend({data_points: points.map(point => {
+                const source = efRestLocalDisplayQuaternion(node, [
+                    parseFloat(point.x), parseFloat(point.y), parseFloat(point.z)
+                ]);
+                const euler = new THREE.Euler().setFromQuaternion(source, getEulerOrder());
+                return {
+                    x: roundNumber(THREE.MathUtils.radToDeg(euler.x) - restEuler[0], 6),
+                    y: roundNumber(THREE.MathUtils.radToDeg(euler.y) - restEuler[1], 6),
+                    z: roundNumber(THREE.MathUtils.radToDeg(euler.z) - restEuler[2], 6)
+                };
+            })});
+            keyframe.ef_key_space = undefined;
+            converted++;
+        }
+    }
+    return converted;
+}
+
+// 导入/打开工程时统一定调: 探测宿主语义, 必要时把 rest-local 键改写为显示增量.
+// 探测失败时保持 rest-local (与上一版行为一致), 不让异常打断导入/打开流程.
+function efApplyHostRotationKeySpace(animation, boneByName) {
+    if (!animation) return 'rest-local';
+    let space = 'rest-local';
+    try {
+        const detected = efProbeHostRotationKeySpace(animation, boneByName);
+        space = detected || efFormatRotationKeySpace(Object.values(animation.animators || {})[0]);
+        if (space === 'display') {
+            efConvertAnimationRotationsToDisplaySpace(animation);
+        }
+        console.info('[EpicFight] rotation key space:', space, detected ? '(probed)' : '(format flags)');
+    } catch (error) {
+        console.error('[EpicFight] failed to detect host rotation key space', error);
+        space = 'rest-local';
+    }
+    animation._ef_key_rotation_space = space;
+    return space;
+}
+
 // 「显示增量」(euler(target) - fix) -> 「rest 局部增量」(euler(Q_rest⁻¹ × Q_target)), 单位: 度.
 // Blockbench 5.x 四元数插值下关键帧按 Q_rest × Q(key) 还原, 手工关键帧若不换算,
 // 加键瞬间预览就会跳, 所以加键/改键后要写回 rest 局部表示.
@@ -1980,7 +2119,9 @@ function efWriteMatchedBoneRotation(clip, bone, time, rotation) {
         return efWriteRestLocalRotationKey(clip, bone, time, rotation);
     }
     const key = efWriteMatchKey(clip, bone, 'rotation', time, rotation);
-    if (!quaternionMode) return key;
+    // 该动画已被判定为欧拉角语义 (宿主不按 Q_rest × Q(key) 还原), 直接保留显示增量,
+    // 否则会写出与其余关键帧不同语义的键.
+    if (!quaternionMode || clip._ef_key_rotation_space === 'display') return key;
     // 旧 .bbmodel 或未知宿主的兼容探针: 写入后回读, 必要时改写成 rest 局部(并打标)
     const sampled = withAnimationSampleTime(time, () => ba.interpolate('rotation', false));
     if (!Array.isArray(sampled)) return key;
@@ -10410,10 +10551,29 @@ function restoreEFAnimatorTargets() {
     // Blockbench quaternion interpolation uses animator.group before the first export.
     if (typeof Project === 'undefined' || !Project || !ArmatureBone.all) return;
     const byId = new Map(ArmatureBone.all.map(bone => [bone.uuid, bone]));
+    const boneByName = {};
+    byId.forEach(bone => { boneByName[String(bone.name).toLowerCase()] = bone; });
     for (const clip of Animation.all) {
-        if (!Array.isArray(clip._ef_coord_data?.order)) continue;
+        if (!clip || !clip.animators) continue;
+        const markedCoord = Array.isArray(clip._ef_coord_data?.order);
         for (const animator of Object.values(clip.animators)) {
-            if (animator.quaternion_interpolation && byId.has(animator.uuid)) animator.group = byId.get(animator.uuid);
+            if (!animator) continue;
+            if ((markedCoord || animator.quaternion_interpolation) && byId.has(animator.uuid)) animator.group = byId.get(animator.uuid);
+        }
+        // 旧版插件在欧拉角主机上留下的 rest-local 键: 打开工程时按宿主实际语义纠正,
+        // 否则预览与手工加键都会整段错位 (导出虽仍对称, 但无法在视口里核对).
+        if (clip._ef_key_rotation_space === 'rest-local') {
+            try {
+                const space = efProbeHostRotationKeySpace(clip, boneByName)
+                    || efFormatRotationKeySpace(Object.values(clip.animators)[0]);
+                if (space === 'display') {
+                    efConvertAnimationRotationsToDisplaySpace(clip);
+                    clip._ef_key_rotation_space = 'display';
+                    console.info('[EpicFight] rotation keys converted to host display space:', clip.name);
+                }
+            } catch (error) {
+                console.error('[EpicFight] failed to normalize loaded rotation keys', error);
+            }
         }
     }
 }
