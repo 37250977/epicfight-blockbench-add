@@ -1928,6 +1928,67 @@ function efNormalizeHandKeyframe(animator, keyframe, value, channel) {
     }
 }
 
+// IK/FK 写入关键帧: 把「显示增量」换算成 rest 局部并打标, 与预览(Q_rest × Q(key))和
+// 导出语义保持一致. legacy 动画经兼容探针回退时也走这里, 不再留下未打标的 rest 局部值.
+function efWriteRestLocalRotationKey(clip, bone, time, rotation) {
+    const animator = clip.getBoneAnimator(bone);
+    animator.group = bone;
+    if (!animator.rotation) animator.rotation = [];
+    const local = efDisplayDeltaToRestLocal(bone, rotation).map(value => Number(value.toFixed(6)));
+    const data = {x: local[0], y: local[1], z: local[2]};
+    const existing = animator.rotation.find(keyframe => Math.abs(keyframe.time - time) < 1e-7);
+    if (existing) existing.extend({data_points: [data]});
+    const key = existing || animator.addKeyframe({channel: 'rotation', time, data_points: [data]});
+    key.ef_visual_rotation = false;
+    key.ef_key_space = 'rest-local';
+    return key;
+}
+
+// 插件写入非旋转通道(或 legacy 显示增量旋转)的通用入口
+function efWriteMatchKey(clip, node, channel, time, values) {
+    const ba = clip.getBoneAnimator(node);
+    ba.group = node;
+    if (!ba[channel]) ba[channel] = [];
+    // Molang treats scientific notation like "2.46e-7" as an expression
+    // and can evaluate it to -7. Normalize sub-micro rounding noise to zero.
+    const numeric = values.map(v => Number(v.toFixed(6)));
+    const data = {x: numeric[0], y: numeric[1], z: numeric[2]};
+    const existing = ba[channel].find(k => Math.abs(k.time - time) < 1e-7);
+    if (existing) existing.extend({data_points: [data]});
+    const key = existing || ba.addKeyframe({channel, time, data_points: [data]});
+    if (channel === 'rotation') key.ef_visual_rotation = true;
+    return key;
+}
+
+function efLocalRotationKey(node, quaternion) {
+    const order = node.mesh.rotation.order;
+    const e = new THREE.Euler().setFromQuaternion(quaternion, order);
+    const fix = node.mesh.fix_rotation || new THREE.Euler(0, 0, 0, order);
+    return ['x', 'y', 'z'].map(axis => THREE.MathUtils.radToDeg(e[axis] - fix[axis]));
+}
+
+// IK/FK 旋转写入: 统一入口. rest-local 动画直写; legacy 动画先按旧语义写, 再探针回读,
+// 宿主按四元数解释(Q_rest × Q(key))时改写为 rest 局部并打标.
+function efWriteMatchedBoneRotation(clip, bone, time, rotation) {
+    const ba = clip.getBoneAnimator(bone);
+    const quaternionMode = !!(ba.quaternion_interpolation || Format.quaternion_interpolation);
+    const fix = bone.mesh.fix_rotation || new THREE.Euler(0, 0, 0, getEulerOrder());
+    const absolute = offsets => new THREE.Quaternion().setFromEuler(new THREE.Euler(
+        fix.x + THREE.MathUtils.degToRad(offsets[0]), fix.y + THREE.MathUtils.degToRad(offsets[1]),
+        fix.z + THREE.MathUtils.degToRad(offsets[2]), fix.order));
+    if (quaternionMode && clip._ef_key_rotation_space === 'rest-local') {
+        return efWriteRestLocalRotationKey(clip, bone, time, rotation);
+    }
+    const key = efWriteMatchKey(clip, bone, 'rotation', time, rotation);
+    if (!quaternionMode) return key;
+    // 旧 .bbmodel 或未知宿主的兼容探针: 写入后回读, 必要时改写成 rest 局部(并打标)
+    const sampled = withAnimationSampleTime(time, () => ba.interpolate('rotation', false));
+    if (!Array.isArray(sampled)) return key;
+    const wanted = absolute(rotation);
+    if (wanted.angleTo(absolute(sampled)) <= 1e-6) return key;
+    return efWriteRestLocalRotationKey(clip, bone, time, rotation);
+}
+
 function withAnimationSampleTime(time, sample) {
     // Animation.time is a getter derived from Timeline.time, not a writable cursor.
     const previous = Timeline.time;
@@ -6623,52 +6684,6 @@ function efSetupIKSupportInner() {
     function efSelectedChainMode() {
         const controller = efSelectedSwitchController();
         return controller ? efChainMode(Animation.selected, controller) : null;
-    }
-    function efWriteMatchKey(clip, node, channel, time, values) {
-        const ba = clip.getBoneAnimator(node);
-        ba.group = node;
-        if (!ba[channel]) ba[channel] = [];
-        // Molang treats scientific notation like "2.46e-7" as an expression
-        // and can evaluate it to -7. Normalize sub-micro rounding noise to zero.
-        const numeric = values.map(v => Number(v.toFixed(6)));
-        const data = {x:numeric[0], y:numeric[1], z:numeric[2]};
-        const existing = ba[channel].find(k => Math.abs(k.time-time) < 1e-7);
-        // Replace both sides of a split key with the matched value on the COPY.
-        if (existing) existing.extend({data_points:[data]});
-        const key = existing || ba.addKeyframe({channel,time,data_points:[data]});
-        if (channel === 'rotation') key.ef_visual_rotation = true;
-        return key;
-    }
-    function efLocalRotationKey(node, quaternion) {
-        const order = node.mesh.rotation.order;
-        const e = new THREE.Euler().setFromQuaternion(quaternion, order);
-        const fix = node.mesh.fix_rotation || new THREE.Euler(0,0,0,order);
-        return ['x','y','z'].map(axis => THREE.MathUtils.radToDeg(e[axis] - fix[axis]));
-    }
-    // 「显示增量」(euler(target) - fix) -> 「rest 局部增量」(euler(Q_rest⁻¹ × Q_target)).
-    // Blockbench 5.x 四元数插值下关键帧按 Q_rest × Q(key) 还原, 必须存后者.
-    function efWriteMatchedBoneRotation(clip, bone, time, rotation) {
-        const ba = clip.getBoneAnimator(bone);
-        const quaternionMode = !!(ba.quaternion_interpolation || Format.quaternion_interpolation);
-        const fix = bone.mesh.fix_rotation || new THREE.Euler(0, 0, 0, 'ZYX');
-        const absolute = offsets => new THREE.Quaternion().setFromEuler(new THREE.Euler(
-            fix.x + THREE.MathUtils.degToRad(offsets[0]), fix.y + THREE.MathUtils.degToRad(offsets[1]),
-            fix.z + THREE.MathUtils.degToRad(offsets[2]), fix.order));
-        if (quaternionMode && clip._ef_key_rotation_space === 'rest-local') {
-            // Blockbench 5.x: Q_pose = Q_rest × Q(key) -> 直接写 rest 局部增量, 并标记为非显示增量
-            const key = efWriteMatchKey(clip, bone, 'rotation', time, efDisplayDeltaToRestLocal(bone, rotation));
-            key.ef_visual_rotation = false;
-            key.ef_key_space = 'rest-local';
-            return key;
-        }
-        const key = efWriteMatchKey(clip, bone, 'rotation', time, rotation);
-        if (!quaternionMode) return key;
-        // 旧 .bbmodel 或未知宿主的兼容探针: 写入后回读, 必要时改写成 rest 局部
-        const sampled = withAnimationSampleTime(time, () => ba.interpolate('rotation', false));
-        if (!Array.isArray(sampled)) return key;
-        const wanted = absolute(rotation);
-        if (wanted.angleTo(absolute(sampled)) <= 1e-6) return key;
-        return efWriteMatchKey(clip, bone, 'rotation', time, efDisplayDeltaToRestLocal(bone, rotation));
     }
     function efMatchController(clip, node, time, position, orientation) {
         node.mesh.parent.updateWorldMatrix(true,false);
