@@ -285,6 +285,7 @@ const allKeyCount = Object.values(anim.animators).reduce((n, a) => n + a.keyfram
 const animMetrics = {
     keyframeCount: allKeyCount,
     rotationKeyCount: rotKeyCount,
+    taggedRotationKeys: Object.values(anim.animators).reduce((n, a) => n + a.rotation.filter(kf => kf.ef_key_space === 'rest-local').length, 0),
     boneTrackCount: Object.keys(anim.animators).length,
     length: anim.length,
     marker: anim._ef_key_rotation_space === undefined ? null : anim._ef_key_rotation_space,
@@ -462,6 +463,7 @@ function saveAnimation(a) {
             keyframes: animator.keyframes.map(kf => ({
                 channel: kf.channel, time: kf.time, x: kf.x, y: kf.y, z: kf.z,
                 interpolation: kf.interpolation, ef_visual_rotation: kf.ef_visual_rotation,
+                ef_key_space: kf.ef_key_space,
             })),
         };
     }
@@ -479,7 +481,10 @@ function remapSaved(saved, sourceAnim, targetScene) {
     return out;
 }
 function loadAnimation(json, targetScene) {
-    const a = new S.Animation(json).add(false);
+    // .bbmodel loading does not go through createKeyframe; bypass the plugin's hand-key hook.
+    const forConstructor = Object.assign({}, json);
+    delete forConstructor._ef_key_rotation_space;
+    const a = new S.Animation(forConstructor).add(false);
     for (const uuid in json.animators) {
         const bone = targetScene.byName[Object.keys(targetScene.byName).find(n => targetScene.byName[n].uuid === uuid)];
         const animator = a.getBoneAnimator(bone);
@@ -488,8 +493,11 @@ function loadAnimation(json, targetScene) {
         for (const kf of json.animators[uuid].keyframes) {
             const created = animator.createKeyframe({ x: kf.x, y: kf.y, z: kf.z }, kf.time, kf.channel, false, false);
             created.ef_visual_rotation = kf.ef_visual_rotation;
+            created.ef_key_space = kf.ef_key_space;
         }
     }
+    // Marker is restored after key creation so the hand-key hook cannot re-convert .bbmodel data.
+    a._ef_key_rotation_space = json._ef_key_rotation_space;
     return a;
 }
 function tracksDiff(a, b) {
@@ -517,6 +525,8 @@ const legacyExportAfterLoad = S.buildAnimationData(loadedLegacy, 'matrix', false
 const persistMetrics = {
     savedMainMarker: Object.prototype.hasOwnProperty.call(savedMain, '_ef_key_rotation_space') ? savedMain._ef_key_rotation_space : null,
     loadedMainMarker: loadedMain._ef_key_rotation_space === undefined ? null : loadedMain._ef_key_rotation_space,
+    taggedRotationKeysLoaded: Object.values(loadedMain.animators).reduce((n, a) => n + a.rotation.filter(kf => kf.ef_key_space === 'rest-local').length, 0),
+    savedMainTaggedKeys: Object.values(savedMain.animators).reduce((n, a) => n + (a.keyframes || []).filter(kf => kf.ef_key_space === 'rest-local').length, 0),
     mainExportDiffAfterLoad: tracksDiff(mainExportReference, mainExportAfterLoad),
     savedMainHashesCoord: Object.prototype.hasOwnProperty.call(savedMain, '_ef_coord_data'),
     legacySavedHasMarker: Object.prototype.hasOwnProperty.call(savedLegacy, '_ef_key_rotation_space'),

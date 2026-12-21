@@ -345,27 +345,16 @@ const CHANNELS = {
     scale: { name: 'scale', mutable: true, transform: true },
 };
 
-class BoneAnimator {
+class GeneralAnimator {
     constructor(uuid, animation, element) {
         this.uuid = uuid;
         this.animation = animation;
         this.element = element;
-        this.group = element;
-        this.type = 'bone';
-        this.quaternion_interpolation = false;
-        this.rotation_global = false;
         this.channels = CHANNELS;
         this.position = [];
         this.rotation = [];
         this.scale = [];
         this.muted = {};
-        this._name = element && element.name;
-    }
-    get name() { return this._name; }
-    set name(v) { this._name = v; }
-    getGroup() {
-        if (!this.group) this.group = this.element;
-        return this.group;
     }
     get keyframes() {
         const arr = [];
@@ -385,8 +374,26 @@ class BoneAnimator {
             keyframes: this.keyframes.map(kf => ({
                 channel: kf.channel, time: kf.time, x: kf.x, y: kf.y, z: kf.z,
                 interpolation: kf.interpolation, ef_visual_rotation: kf.ef_visual_rotation,
+                ef_key_space: kf.ef_key_space,
             })),
         };
+    }
+}
+
+class BoneAnimator extends GeneralAnimator {
+    constructor(uuid, animation, element) {
+        super(uuid, animation, element);
+        this.group = element;
+        this.type = 'bone';
+        this.quaternion_interpolation = false;
+        this.rotation_global = false;
+        this._name = element && element.name;
+    }
+    get name() { return this._name; }
+    set name(v) { this._name = v; }
+    getGroup() {
+        if (!this.group) this.group = this.element;
+        return this.group;
     }
     // Verbatim semantics of Blockbench master BoneAnimator.interpolate (linear keys, quaternion mode).
     interpolate(channel, allow_expression, axis) {
@@ -558,6 +565,7 @@ function loadPlugin(pluginPath) {
         NullObject,
         Animation,
         Keyframe,
+        GeneralAnimator,
         BoneAnimator,
         NullObjectAnimator,
         Animator,
@@ -613,7 +621,7 @@ function loadPlugin(pluginPath) {
 
 module.exports = {
     THREE, Format, Timeline, Project, Property, OutlinerNode, Group, Armature, ArmatureBone, Cube,
-    Mesh, MeshFace, NullObject, Animation, Keyframe, BoneAnimator, NullObjectAnimator, Animator,
+    Mesh, MeshFace, NullObject, Animation, Keyframe, GeneralAnimator, BoneAnimator, NullObjectAnimator, Animator,
     Action, MenuBar, Blockbench, Codecs, Modes, BarItems, Undo, Preview, settings,
     loadPlugin, documentStub, windowStub,
 };

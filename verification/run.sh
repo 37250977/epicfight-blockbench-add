@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Reproduces the verification run for the EpicFight Blockbench rotation fix.
+# Reproduces the round-2 verification run (per-key ef_key_space fix).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 PATCH="/trae/shared/agv2_e07e045676f8fd0b9f0ca410847484e2281345bb/ef-fix-verify/epicfight-fix.patch"
+SHARED_JS="/trae/shared/agv2_e07e045676f8fd0b9f0ca410847484e2281345bb/ef-fix-verify/epicfight_export.js"
 COMMIT="5994b52dfa23cd7c5c7b16752251e03e764588c5"
-WORK="${WORK:-/tmp/ef-fix-verify}"
+WORK="${WORK:-/tmp/ef-fix-verify-r2}"
 
 rm -rf "$WORK"
 mkdir -p "$WORK/base" "$WORK/fixed" "$WORK/out/base" "$WORK/out/fixed" "$WORK/deps"
@@ -19,8 +20,9 @@ cp -a "$WORK/base/." "$WORK/fixed/"
 
 echo "== git apply --check =="
 (cd "$WORK/fixed" && git apply --check "$PATCH" && git apply "$PATCH")
-echo "patched blob: $(git -C . hash-object "$WORK/fixed/epicfight_export.js")"
-echo "shared  blob: $(git -C . hash-object "/trae/shared/agv2_e07e045676f8fd0b9f0ca410847484e2281345bb/ef-fix-verify/epicfight_export.js")"
+echo "patched sha256: $(sha256sum "$WORK/fixed/epicfight_export.js" | cut -d' ' -f1)"
+echo "shared  sha256: $(sha256sum "$SHARED_JS" | cut -d' ' -f1)"
+cmp "$WORK/fixed/epicfight_export.js" "$SHARED_JS" && echo "patched file == shared file"
 
 echo "== node --check =="
 node --check "$WORK/base/epicfight_export.js"
@@ -30,9 +32,14 @@ for v in base fixed; do
   echo "== scenarios: $v =="
   node "verification/run_version.cjs" "$WORK/$v/epicfight_export.js" "$WORK/out/$v" > "$WORK/out/$v.json" 2> "$WORK/out/$v.log"
   node "verification/ik_test.cjs" "$WORK/$v/epicfight_export.js" > "$WORK/out/ik.$v.json"
-  node "verification/manual_key_test.cjs" "$WORK/$v/epicfight_export.js" > "$WORK/out/manual.$v.json"
+  node "verification/handkey_test.cjs" "$WORK/$v/epicfight_export.js" > "$WORK/out/handkey.$v.json"
 done
+node "verification/hook_test.cjs" "$WORK/fixed/epicfight_export.js" > "$WORK/out/hook.fixed.json"
 node "verification/coord_import_test.cjs" "$WORK/fixed/epicfight_export.js" > "$WORK/out/coord.fixed.json"
+node "verification/compat_test.cjs" "$WORK/fixed/epicfight_export.js" > "$WORK/out/compat.round2.json"
+if [ -n "${ROUND1_PLUGIN:-}" ]; then
+  node "verification/compat_test.cjs" "$ROUND1_PLUGIN" > "$WORK/out/compat.round1.json"
+fi
 
 echo "== summary =="
 node "verification/summarize.cjs" "$WORK/out"

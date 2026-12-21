@@ -1,31 +1,31 @@
-// Verifies the IK/FK write semantics by evaluating the shipped nested functions verbatim.
+// Round-2 IK/FK write semantics, evaluated from the shipped nested functions verbatim.
 const fs = require('fs');
 const vm = require('vm');
 const THREE = require('three');
 
 const SRC = process.argv[2];
+const source = fs.readFileSync(SRC, 'utf8');
 
-function extractFunction(source, name) {
+function extractFunction(text, name) {
     const marker = 'function ' + name + '(';
-    const start = source.indexOf(marker);
+    const start = text.indexOf(marker);
     if (start < 0) return null;
-    let i = source.indexOf('{', start);
+    let i = text.indexOf('{', start);
     let depth = 0;
-    for (; i < source.length; i++) {
-        const c = source[i];
-        if (c === '{') depth++;
-        else if (c === '}') {
+    for (; i < text.length; i++) {
+        if (text[i] === '{') depth++;
+        else if (text[i] === '}') {
             depth--;
-            if (depth === 0) return source.slice(start, i + 1);
+            if (depth === 0) return text.slice(start, i + 1);
         }
     }
     return null;
 }
 
-const names = ['efWriteMatchKey', 'efLocalRotationKey', 'efDisplayDeltaToRestLocal', 'efWriteMatchedBoneRotation', 'efMatchController'];
+const names = ['getEulerOrder', 'efWriteMatchKey', 'efLocalRotationKey', 'efDisplayDeltaToRestLocal', 'efWriteMatchedBoneRotation', 'efMatchController'];
 const texts = [];
 for (const n of names) {
-    const t = extractFunction(fs.readFileSync(SRC, 'utf8'), n);
+    const t = extractFunction(source, n);
     if (t) texts.push(t);
 }
 const host = {
@@ -41,16 +41,13 @@ const factory = vm.runInNewContext(`(function(THREE, Format, Timeline){
 })`, host);
 const api = factory(host.THREE, host.Format, host.Timeline);
 
-// ---- minimal clip/animator/keyframe stubs (Blockbench-shaped) ----
 const MODE = { quat: 'quat', euler: 'euler' };
 let hostMode = MODE.quat;
 
 function makeKeyframe(data, animator) {
     const kf = {
-        channel: data.channel,
-        time: data.time,
-        x: 0, y: 0, z: 0,
-        ef_visual_rotation: undefined,
+        channel: data.channel, time: data.time, x: 0, y: 0, z: 0,
+        ef_visual_rotation: undefined, ef_key_space: undefined,
         calc(axis) { return kf[axis]; },
         extend(d) {
             const dp = d && d.data_points ? d.data_points[0] : d;
@@ -63,12 +60,9 @@ function makeKeyframe(data, animator) {
     else if (data.data_points) kf.extend(data);
     return kf;
 }
-
 function makeAnimator(bone) {
     const animator = {
-        group: bone,
-        element: bone,
-        quaternion_interpolation: true,
+        group: bone, element: bone, quaternion_interpolation: true,
         rotation: [], position: [], scale: [],
         get keyframes() { return [...this.rotation, ...this.position, ...this.scale]; },
         addKeyframe(data) {
@@ -79,8 +73,7 @@ function makeAnimator(bone) {
         },
         getGroup() { return bone; },
         interpolate(channel) {
-            const keys = this[channel] || [];
-            const key = keys.find(k => Math.abs(k.time - host.Timeline.time) < 1 / 1200);
+            const key = (this[channel] || []).find(k => Math.abs(k.time - host.Timeline.time) < 1 / 1200);
             if (!key) return false;
             if (channel !== 'rotation') return ['x', 'y', 'z'].map(a => key[a]);
             const fix = bone.mesh.fix_rotation;
@@ -94,7 +87,6 @@ function makeAnimator(bone) {
     };
     return animator;
 }
-
 function makeClip(marker) {
     const animators = {};
     return {
@@ -106,7 +98,6 @@ function makeClip(marker) {
         animators,
     };
 }
-
 function makeBone(restDeg) {
     const mesh = new THREE.Object3D();
     mesh.rotation.order = 'ZYX';
@@ -119,14 +110,7 @@ function makeBone(restDeg) {
     parent.updateMatrixWorld(true);
     return { uuid: 'bone', name: 'Shoulder_R', mesh, position: [0, 0, 0], ef_ik: {} };
 }
-
-function absoluteFromDisplay(bone, displayDeg) {
-    const fix = bone.mesh.fix_rotation;
-    return new THREE.Quaternion().setFromEuler(new THREE.Euler(
-        fix.x + THREE.MathUtils.degToRad(displayDeg[0]),
-        fix.y + THREE.MathUtils.degToRad(displayDeg[1]),
-        fix.z + THREE.MathUtils.degToRad(displayDeg[2]), 'ZYX'));
-}
+const angleDeg = (a, b) => THREE.MathUtils.radToDeg(2 * Math.acos(Math.min(1, Math.abs(a.normalize().dot(b.normalize())))));
 function replayHost(bone, key) {
     const fix = bone.mesh.fix_rotation;
     if (hostMode === MODE.euler) {
@@ -137,37 +121,49 @@ function replayHost(bone, key) {
         .multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(
             THREE.MathUtils.degToRad(key.x), THREE.MathUtils.degToRad(key.y), THREE.MathUtils.degToRad(key.z), 'ZYX')));
 }
-const angleDeg = (a, b) => THREE.MathUtils.radToDeg(2 * Math.acos(Math.min(1, Math.abs(a.normalize().dot(b.normalize())))));
+// How the round-2 exporter will read this key back (per-key space).
+function exportSemantics(bone, key) {
+    const fix = bone.mesh.fix_rotation;
+    if (key.ef_key_space === 'rest-local') {
+        return new THREE.Quaternion().setFromEuler(fix.clone())
+            .multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(
+                THREE.MathUtils.degToRad(key.x), THREE.MathUtils.degToRad(key.y), THREE.MathUtils.degToRad(key.z), 'ZYX')));
+    }
+    return new THREE.Quaternion().setFromEuler(new THREE.Euler(
+        fix.x + THREE.MathUtils.degToRad(key.x), fix.y + THREE.MathUtils.degToRad(key.y), fix.z + THREE.MathUtils.degToRad(key.z), 'ZYX'));
+}
 const asArray = key => [key.x, key.y, key.z];
 const maxAbs = (a, b) => Math.max(...a.map((v, i) => Math.abs(v - b[i])));
 
-const rest = [130, 30, -20]; // composite rest rotation (like shoulder in the biped rig)
+const rest = [130, 30, -20];
 const targetLocal = new THREE.Quaternion().setFromEuler(new THREE.Euler(
     THREE.MathUtils.degToRad(25), THREE.MathUtils.degToRad(-40), THREE.MathUtils.degToRad(15), 'ZYX'));
 
 const results = { plugin: SRC, hasRestLocalHelper: !!api.efDisplayDeltaToRestLocal, cases: {} };
 
+function record(bone, key, target) {
+    return {
+        tag: key.ef_key_space === undefined ? null : key.ef_key_space,
+        previewErrDeg: angleDeg(replayHost(bone, key), target.clone()),
+        exportErrDeg: angleDeg(exportSemantics(bone, key), target.clone()),
+        keyIsDisplayDelta: maxAbs(asArray(key), api.efLocalRotationKey(bone, target)) < 1e-6,
+        efVisualRotation: key.ef_visual_rotation,
+        key: asArray(key).map(v => +v.toFixed(3)),
+    };
+}
+
 function caseDirect(label, marker, mode) {
     hostMode = mode;
     const bone = makeBone(rest);
     const clip = makeClip(marker);
-    const displayDelta = api.efLocalRotationKey(bone, targetLocal);
-    const key = api.efWriteMatchedBoneRotation(clip, bone, 0.2, displayDelta);
-    const replay = replayHost(bone, key);
-    results.cases[label] = {
-        replayErrDeg: angleDeg(replay, targetLocal.clone()),
-        keyIsDisplayDelta: maxAbs(asArray(key), displayDelta) < 1e-6,
-        key: asArray(key).map(v => +v.toFixed(4)),
-        displayDelta: displayDelta.map(v => +v.toFixed(4)),
-        efVisualRotation: key.ef_visual_rotation,
-    };
+    const key = api.efWriteMatchedBoneRotation(clip, bone, 0.2, api.efLocalRotationKey(bone, targetLocal));
+    results.cases[label] = record(bone, key, targetLocal);
 }
 caseDirect('restLocalClip_quatHost', 'rest-local', MODE.quat);
 caseDirect('legacyClip_quatHost', undefined, MODE.quat);
 caseDirect('legacyClip_eulerHost', undefined, MODE.euler);
 caseDirect('restLocalClip_eulerHost', 'rest-local', MODE.euler);
 
-// efMatchController (unified entry point used by IK drag / FK switching).
 function caseController(label, marker, mode) {
     hostMode = mode;
     const bone = makeBone(rest);
@@ -182,17 +178,14 @@ function caseController(label, marker, mode) {
     api.efMatchController(clip, bone, 0.2, worldPos, worldQuat);
     const rotKey = clip.animators[bone.uuid].rotation[0];
     const posKey = clip.animators[bone.uuid].position[0];
-    const replay = replayHost(bone, rotKey);
     const wantedLocal = parent.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(worldQuat);
     const wantedPos = parent.worldToLocal(worldPos.clone()).sub(bone.mesh.fix_position);
-    results.cases[label] = {
-        replayErrDeg: angleDeg(replay, wantedLocal.clone()),
+    results.cases[label] = Object.assign(record(bone, rotKey, wantedLocal), {
         posErr: Math.max(Math.abs(posKey.x - wantedPos.x), Math.abs(posKey.y - wantedPos.y), Math.abs(posKey.z - wantedPos.z)),
-        rotationKey: asArray(rotKey).map(v => +v.toFixed(4)),
-        efVisualRotation: rotKey.ef_visual_rotation,
-    };
+    });
 }
 caseController('matchController_restLocal_quatHost', 'rest-local', MODE.quat);
+caseController('matchController_legacy_quatHost', undefined, MODE.quat);
 caseController('matchController_legacy_eulerHost', undefined, MODE.euler);
 
 console.log(JSON.stringify(results, null, 1));
